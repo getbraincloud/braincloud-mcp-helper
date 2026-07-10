@@ -1,0 +1,22 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "com.braincloudservers/braincloud-mcp-helper",
+  "title": "brainCloud MCP Helper",
+  "description": "Helper for brainCloud MCP that gives it local file access, enabling easy git sync of cloud code.",
+  "version": "6.0.0",
+  "repository": {
+    "url": "https://github.com/getbraincloud/braincloud-mcp-helper",
+    "source": "github",
+    "subfolder": "packages/mcp-helper"
+  },
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "@braincloud/mcp-helper",
+      "version": "6.0.0",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}
