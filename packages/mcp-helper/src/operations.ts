@@ -202,7 +202,7 @@ export interface SyncResult {
   deletedLocal: string[];
   deletedRemote: string[];
   inSync: string[];
-  /** Paths from brainCloud that would resolve outside the sync folder (e.g. a `..` folder); left alone. */
+  /** Paths that are not safe local file paths (e.g. a `..` folder from brainCloud); never written or deleted. */
   rejected: string[];
   /** The bulk-import summary, if any push/push-new scripts were uploaded. */
   importSummary: unknown;

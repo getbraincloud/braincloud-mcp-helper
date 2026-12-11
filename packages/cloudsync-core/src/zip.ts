@@ -49,8 +49,8 @@ export function buildImportZip(scripts: ZipScript[]): Uint8Array {
  * `.cloudcode.js` entry is parsed; the logical path is taken from the metadata block's
  * `folderPath` + `scriptName` when present, otherwise derived from the entry path. Directories,
  * hidden files and non-script entries are skipped, and so is any script whose logical path is not
- * safe to write locally (see `isSafeLogicalPath`): a `..` folder, for example. Callers report those
- * from the version listing, where `classifyScripts` marks them `rejected`.
+ * safe to write locally (see `isSafeLogicalPath`): a `..` folder, for example. The version listing
+ * normally carries the same path, and `classifyScripts` reports it as `rejected` there.
  */
 export function expandExportZip(data: Uint8Array): ZipScript[] {
   const entries = unzipSync(data);
