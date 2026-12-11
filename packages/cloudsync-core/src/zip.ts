@@ -1,5 +1,6 @@
 import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate';
 import { buildCcjs, parseCcjs, type ScriptMetadata } from './metadata';
+import { isSafeLogicalPath } from './paths';
 
 /**
  * A script in its on-disk/logical form for zipping. `path` is the full logical path including the
@@ -47,7 +48,9 @@ export function buildImportZip(scripts: ZipScript[]): Uint8Array {
  * Expand an export zip (`GET /script?export=true`) into scripts. Each `.js` / `.ccjs` /
  * `.cloudcode.js` entry is parsed; the logical path is taken from the metadata block's
  * `folderPath` + `scriptName` when present, otherwise derived from the entry path. Directories,
- * hidden files and non-script entries are skipped.
+ * hidden files and non-script entries are skipped, and so is any script whose logical path is not
+ * safe to write locally (see `isSafeLogicalPath`): a `..` folder, for example. Callers report those
+ * from the version listing, where `classifyScripts` marks them `rejected`.
  */
 export function expandExportZip(data: Uint8Array): ZipScript[] {
   const entries = unzipSync(data);
@@ -73,11 +76,11 @@ export function expandExportZip(data: Uint8Array): ZipScript[] {
         ? normalizeFolder(parsed.metadata.folderPath)
         : fromEntry.folderPath;
 
-    scripts.push({
-      path: folderPath ? `${folderPath}/${scriptName}` : scriptName,
-      body: parsed.body,
-      metadata: parsed.metadata,
-    });
+    const path = folderPath ? `${folderPath}/${scriptName}` : scriptName;
+    if (!isSafeLogicalPath(path)) {
+      continue; // would resolve outside the sync folder
+    }
+    scripts.push({ path, body: parsed.body, metadata: parsed.metadata });
   }
 
   return scripts.sort((a, b) => a.path.localeCompare(b.path));

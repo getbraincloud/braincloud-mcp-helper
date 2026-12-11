@@ -195,6 +195,8 @@ export interface SyncResult {
   deletedLocal: string[];
   deletedRemote: string[];
   inSync: string[];
+  /** Paths from brainCloud that would resolve outside the sync folder (e.g. a `..` folder); left alone. */
+  rejected: string[];
   /** The bulk-import summary, if any push/push-new scripts were uploaded. */
   importSummary: unknown;
 }
@@ -229,7 +231,7 @@ export async function sync(
 
   const result: SyncResult = {
     pulled: [], pushed: [], merged: [], converged: [], conflicted: [],
-    deletedLocal: [], deletedRemote: [], inSync: [], importSummary: null,
+    deletedLocal: [], deletedRemote: [], inSync: [], rejected: [], importSummary: null,
   };
   const pushPaths: string[] = [];
   const settled = new Set<string>(); // paths whose base should be refreshed at the end
@@ -239,6 +241,10 @@ export async function sync(
     switch (status.action) {
       case 'in-sync':
         result.inSync.push(path);
+        break;
+
+      case 'rejected':
+        result.rejected.push(path);
         break;
 
       case 'pull':

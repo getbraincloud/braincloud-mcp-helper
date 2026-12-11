@@ -51,7 +51,13 @@ import { classifyScripts } from '@braincloud/cloudsync-core';
 const statuses = classifyScripts({ local, base, remote });
 // → [{ path, action, reason }], action ∈
 //   in-sync | pull | push | pull-new | push-new | converged | conflict | delete-local | delete-remote
+//   | rejected
 ```
+
+A path that would resolve outside the sync folder (a `..` or `.` segment, an empty segment, a
+backslash or a drive letter) is classified `rejected` whatever its state, and `expandExportZip`
+drops it. A host must never write or delete a file for it. `isSafeLogicalPath` and
+`unsafePathReason` expose the same check.
 
 Cheap diff: remote-changed = `remote.version !== base.version`; local-changed =
 `local.hash !== base.sha256`. Remote content is only needed to distinguish `conflict` from

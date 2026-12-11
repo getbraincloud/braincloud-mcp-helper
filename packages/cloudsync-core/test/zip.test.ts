@@ -5,6 +5,8 @@ import {
   expandExportZip,
   parseCcjs,
   META_MARKER,
+  buildCcjs,
+  type ScriptMetadata,
   type ZipScript,
 } from '../src/index';
 
@@ -97,5 +99,29 @@ describe('expandExportZip', () => {
       'b.cloudcode.js': strToU8('main();'),
     });
     expect(expandExportZip(zip).map((s) => s.path).sort()).toEqual(['a', 'b']);
+  });
+});
+
+describe('expandExportZip — unsafe paths', () => {
+  const block = (meta: Record<string, unknown>) => buildCcjs('main();', meta as ScriptMetadata);
+
+  it('skips a script whose folderPath would leave the sync folder', () => {
+    const zip = buildImportZip([
+      { path: '../out/x', body: 'outside();' },
+      { path: 'utils/ok', body: 'ok();' },
+    ]);
+    expect(expandExportZip(zip).map((s) => s.path)).toEqual(['utils/ok']);
+  });
+
+  it.each([
+    ['folderPath with ..', { folderPath: 'a/../../x', scriptName: 'y' }],
+    ['folderPath of ./', { folderPath: './x', scriptName: 'y' }],
+    ['scriptName of ..', { folderPath: 'a', scriptName: '..' }],
+    ['scriptName with ../', { scriptName: '../y' }],
+    ['Windows-style ..\\ folder', { folderPath: '..\\x', scriptName: 'y' }],
+    ['drive letter', { folderPath: 'C:/x', scriptName: 'y' }],
+  ])('skips a %s from the metadata block', (_label, meta) => {
+    const zip = zipSync({ 'y.ccjs': strToU8(block(meta)), 'good.ccjs': strToU8('main();') });
+    expect(expandExportZip(zip).map((s) => s.path)).toEqual(['good']);
   });
 });

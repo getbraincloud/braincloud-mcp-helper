@@ -78,3 +78,18 @@ describe('classifyScripts — set diff', () => {
     expect(result.find((r) => r.path === 'd')!.action).toBe('delete-remote'); // local gone, remote unchanged
   });
 });
+
+describe('classifyScripts — unsafe paths', () => {
+  it('marks a path that would leave the sync folder as rejected, whatever its state', () => {
+    const plan = classifyScripts({
+      local: { ok: { hash: 'h' } },
+      base: { '../stale': { version: 1, sha256: 'h' } },
+      remote: { '../out/x': { version: 1 }, ok: { version: 1 } },
+    });
+    expect(plan.map((p) => [p.path, p.action])).toEqual([
+      ['../out/x', 'rejected'],
+      ['../stale', 'rejected'],
+      ['ok', 'conflict'],
+    ]);
+  });
+});
