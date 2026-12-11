@@ -127,6 +127,13 @@ export async function pull(
     deleted.push(path);
   }
 
+  // A rejected path is never synced, so a base record for it (left by an earlier helper) is dropped.
+  for (const p of plan) {
+    if (p.action === 'rejected') {
+      removeBranchScript(local, branch, p.path);
+    }
+  }
+
   touch(local, branch, options);
   await writeLocalState(rootDir, local);
 
@@ -244,6 +251,8 @@ export async function sync(
         break;
 
       case 'rejected':
+        // Never synced, so drop any base record an earlier helper left for it.
+        removeBranchScript(local, branch, path);
         result.rejected.push(path);
         break;
 

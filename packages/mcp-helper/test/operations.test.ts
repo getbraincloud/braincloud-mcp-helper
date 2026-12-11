@@ -436,6 +436,10 @@ describe('paths from brainCloud that would leave the sync folder', () => {
     expect(result.deleted).toEqual([]);
     expect(result.skipped).toContainEqual(expect.objectContaining({ path: '../other', action: 'rejected' }));
     expect(await fs.readFile(other, 'utf8')).toBe('keep();');
+    // The stale base record is dropped, so it is not reported again.
+    expect((await readLocalState(proj))[BRANCH]!.scripts['../other']).toBeUndefined();
+    const again = await pull(proj, TICKET, BRANCH, { fetch, now: NOW, allowDeletes: true });
+    expect(again.skipped.map((s) => s.path)).not.toContain('../other');
   });
 
   it('sync reports the unsafe path as rejected and writes nothing outside', async () => {

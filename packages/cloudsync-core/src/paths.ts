@@ -4,7 +4,8 @@
  * segment is non-empty and is not made only of dots and spaces (`.`, `..`, `.. `), and the path has
  * no backslash (a separator on
  * Windows), colon (a Windows drive, `C:/x` or `C:x`) or NUL. Joining a safe path onto a sync root
- * always lands inside the root.
+ * stays inside the root as a path string; symlinks inside the root are the user's own and are not
+ * resolved here.
  */
 
 /** Why `logicalPath` is unsafe to turn into a local file path, or `undefined` when it is safe. */

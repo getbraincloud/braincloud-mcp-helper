@@ -23,7 +23,7 @@ export type SyncAction =
   | 'conflict'
   | 'delete-local'
   | 'delete-remote'
-  /** The path would resolve outside the sync folder (e.g. a `..` folder); never written or deleted. */
+  /** Not a safe local file path (e.g. a `..` folder); never written or deleted. */
   | 'rejected';
 
 export interface ScriptComparison {
@@ -129,7 +129,7 @@ export function classifyScripts(input: {
   return [...paths].sort().map((path): ScriptStatus => {
     const unsafe = unsafePathReason(path);
     if (unsafe) {
-      return { path, action: 'rejected', reason: `${unsafe}; it would resolve outside the sync folder, so it is skipped` };
+      return { path, action: 'rejected', reason: `${unsafe}, so it is not a safe local file path and is skipped` };
     }
     return classifyScript({
       path,
