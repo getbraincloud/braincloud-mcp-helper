@@ -4,7 +4,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { buildImportZip, expandExportZip, type ZipScript } from '@braincloud/cloudsync-core';
 import { writeScript, readScriptTree, deleteScript } from '../src/fs-tree';
-import { readConfig, readLocalState, writeConfig } from '../src/state';
+import { readConfig, readLocalState, writeConfig, writeLocalState } from '../src/state';
 import { syncStatus, pull, push, sync } from '../src/operations';
 import type { FetchLike, SyncTicket } from '../src/http';
 
@@ -393,5 +393,67 @@ describe('sync', () => {
     expect(r.pushed).toEqual(['localOnly']);
     expect(r.inSync).toContain('both');
     expect(b.remote.localOnly).toBeDefined(); // pushed to remote
+  });
+});
+
+describe('paths from brainCloud that would leave the sync folder', () => {
+  // brainCloud reports a script under a ".." folder.
+  const OUTSIDE_PATH = {
+    '../out/x': { scriptId: 'r0', version: 1, body: 'outside();' },
+    'utils/ok': { scriptId: 'r1', version: 1, body: 'ok();' },
+  };
+
+  let proj: string;
+  beforeEach(async () => {
+    proj = path.join(root, 'proj');
+    await fs.mkdir(proj);
+  });
+
+  it('pull writes the safe script, skips the unsafe one as rejected, and writes nothing outside', async () => {
+    const { fetch } = fakeBuilder(OUTSIDE_PATH);
+    const result = await pull(proj, TICKET, BRANCH, { fetch, now: NOW });
+
+    expect(result.pulled).toEqual(['utils/ok']);
+    expect(result.skipped).toEqual([
+      expect.objectContaining({ path: '../out/x', action: 'rejected' }),
+    ]);
+    await expect(fs.access(path.join(root, 'out'))).rejects.toThrow();
+    expect((await readScriptTree(proj)).map((s) => s.path)).toEqual(['utils/ok']);
+    expect(Object.keys((await readLocalState(proj))[BRANCH]!.scripts)).toEqual(['utils/ok']);
+  });
+
+  it('pull with allowDeletes never deletes outside the root, even for a stale base record', async () => {
+    const other = path.join(root, 'other.ccjs');
+    await fs.writeFile(other, 'keep();');
+    // A base record for "../other" as an earlier helper version could have left in .bcsync.local.
+    const { fetch } = fakeBuilder({ 'utils/ok': OUTSIDE_PATH['utils/ok'] });
+    await pull(proj, TICKET, BRANCH, { fetch, now: NOW });
+    const state = await readLocalState(proj);
+    state[BRANCH]!.scripts['../other'] = { scriptId: 'gone', version: 1, sha256: 'x' };
+    await writeLocalState(proj, state);
+
+    const result = await pull(proj, TICKET, BRANCH, { fetch, now: NOW, allowDeletes: true });
+    expect(result.deleted).toEqual([]);
+    expect(result.skipped).toContainEqual(expect.objectContaining({ path: '../other', action: 'rejected' }));
+    expect(await fs.readFile(other, 'utf8')).toBe('keep();');
+    // The stale base record is dropped, so it is not reported again.
+    expect((await readLocalState(proj))[BRANCH]!.scripts['../other']).toBeUndefined();
+    const again = await pull(proj, TICKET, BRANCH, { fetch, now: NOW, allowDeletes: true });
+    expect(again.skipped.map((s) => s.path)).not.toContain('../other');
+  });
+
+  it('sync reports the unsafe path as rejected and writes nothing outside', async () => {
+    const { fetch } = fakeBuilder(OUTSIDE_PATH);
+    const result = await sync(proj, TICKET, BRANCH, { fetch, now: NOW, allowDeletes: true });
+
+    expect(result.pulled).toEqual(['utils/ok']);
+    expect(result.rejected).toEqual(['../out/x']);
+    await expect(fs.access(path.join(root, 'out'))).rejects.toThrow();
+  });
+
+  it('status classifies the unsafe path as rejected', async () => {
+    const { fetch } = fakeBuilder(OUTSIDE_PATH);
+    const plan = await syncStatus(proj, TICKET, BRANCH, { fetch });
+    expect(plan.find((p) => p.path === '../out/x')!.action).toBe('rejected');
   });
 });

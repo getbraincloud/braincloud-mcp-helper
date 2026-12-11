@@ -127,6 +127,13 @@ export async function pull(
     deleted.push(path);
   }
 
+  // A rejected path is never synced, so a base record for it (left by an earlier helper) is dropped.
+  for (const p of plan) {
+    if (p.action === 'rejected') {
+      removeBranchScript(local, branch, p.path);
+    }
+  }
+
   touch(local, branch, options);
   await writeLocalState(rootDir, local);
 
@@ -195,6 +202,8 @@ export interface SyncResult {
   deletedLocal: string[];
   deletedRemote: string[];
   inSync: string[];
+  /** Paths that are not safe local file paths (e.g. a `..` folder from brainCloud); never written or deleted. */
+  rejected: string[];
   /** The bulk-import summary, if any push/push-new scripts were uploaded. */
   importSummary: unknown;
 }
@@ -229,7 +238,7 @@ export async function sync(
 
   const result: SyncResult = {
     pulled: [], pushed: [], merged: [], converged: [], conflicted: [],
-    deletedLocal: [], deletedRemote: [], inSync: [], importSummary: null,
+    deletedLocal: [], deletedRemote: [], inSync: [], rejected: [], importSummary: null,
   };
   const pushPaths: string[] = [];
   const settled = new Set<string>(); // paths whose base should be refreshed at the end
@@ -239,6 +248,12 @@ export async function sync(
     switch (status.action) {
       case 'in-sync':
         result.inSync.push(path);
+        break;
+
+      case 'rejected':
+        // Never synced, so drop any base record an earlier helper left for it.
+        removeBranchScript(local, branch, path);
+        result.rejected.push(path);
         break;
 
       case 'pull':

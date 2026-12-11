@@ -1,6 +1,12 @@
 import { promises as fs, type Dirent } from 'node:fs';
 import * as path from 'node:path';
-import { buildCcjs, parseCcjs, type ScriptMetadata, type ZipScript } from '@braincloud/cloudsync-core';
+import {
+  buildCcjs,
+  parseCcjs,
+  unsafePathReason,
+  type ScriptMetadata,
+  type ZipScript,
+} from '@braincloud/cloudsync-core';
 
 /**
  * Node filesystem I/O for a local cloud-code tree. This lives in the helper (not cloudsync-core)
@@ -32,7 +38,7 @@ export async function writeScript(rootDir: string, script: ZipScript): Promise<s
     delete metadata.folderPath;
   }
 
-  const fullPath = path.join(rootDir, ...toSegments(script.path)) + '.ccjs';
+  const fullPath = scriptFilePath(rootDir, script.path);
   await fs.mkdir(path.dirname(fullPath), { recursive: true });
   await fs.writeFile(fullPath, buildCcjs(script.body, metadata), 'utf8');
   return fullPath;
@@ -47,9 +53,28 @@ export async function writeScriptTree(rootDir: string, scripts: ZipScript[]): Pr
 
 /** Delete a script file by logical path and prune any folders left empty (up to the root). */
 export async function deleteScript(rootDir: string, scriptPath: string): Promise<void> {
-  const fullPath = path.join(rootDir, ...toSegments(scriptPath)) + '.ccjs';
+  const fullPath = scriptFilePath(rootDir, scriptPath);
   await fs.rm(fullPath, { force: true });
   await pruneEmptyDirs(path.dirname(fullPath), rootDir);
+}
+
+/**
+ * The `.ccjs` file for a logical path, which must resolve inside `rootDir`. Logical paths come from
+ * brainCloud, so this throws for one that is unsafe (a `..` folder, a backslash, a drive letter) or
+ * that would otherwise land outside the root, rather than write or delete a file there.
+ */
+export function scriptFilePath(rootDir: string, logicalPath: string): string {
+  const unsafe = unsafePathReason(logicalPath);
+  if (unsafe) {
+    throw new Error(`Refusing script path "${logicalPath}": ${unsafe}`);
+  }
+  const root = path.resolve(rootDir);
+  const fullPath = path.resolve(root, ...toSegments(logicalPath)) + '.ccjs';
+  const rel = path.relative(root, fullPath);
+  if (rel === '' || rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) {
+    throw new Error(`Refusing script path "${logicalPath}": it resolves outside the sync folder`);
+  }
+  return fullPath;
 }
 
 // --------------------------------------------------------------------------------------------

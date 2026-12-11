@@ -47,4 +47,6 @@ export {
 
 export { buildImportZip, expandExportZip, type ZipScript } from './zip';
 
+export { unsafePathReason, isSafeLogicalPath } from './paths';
+
 export { CcjsParseError, CcjsBuildError, BcSyncParseError } from './errors';

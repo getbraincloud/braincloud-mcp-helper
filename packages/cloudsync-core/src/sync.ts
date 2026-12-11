@@ -11,6 +11,8 @@
  * a true CONFLICT from a CONVERGED (both sides changed to the same thing).
  */
 
+import { unsafePathReason } from './paths';
+
 export type SyncAction =
   | 'in-sync'
   | 'pull'
@@ -20,7 +22,9 @@ export type SyncAction =
   | 'converged'
   | 'conflict'
   | 'delete-local'
-  | 'delete-remote';
+  | 'delete-remote'
+  /** Not a safe local file path (e.g. a `..` folder); never written or deleted. */
+  | 'rejected';
 
 export interface ScriptComparison {
   path: string;
@@ -107,7 +111,9 @@ export function classifyScript(cmp: ScriptComparison): ScriptStatus {
 
 /**
  * Classify every script across the union of local files, base records and remote scripts.
- * Results are returned in stable (sorted-by-path) order.
+ * Results are returned in stable (sorted-by-path) order. A path that is not safe to turn into a
+ * local file path (see `isSafeLogicalPath`) is classified `rejected`, whatever its state, so no
+ * caller writes or deletes a file for it.
  */
 export function classifyScripts(input: {
   local: Record<string, { hash: string }>;
@@ -120,12 +126,16 @@ export function classifyScripts(input: {
     ...Object.keys(input.remote),
   ]);
 
-  return [...paths].sort().map((path) =>
-    classifyScript({
+  return [...paths].sort().map((path): ScriptStatus => {
+    const unsafe = unsafePathReason(path);
+    if (unsafe) {
+      return { path, action: 'rejected', reason: `${unsafe}, so it is not a safe local file path and is skipped` };
+    }
+    return classifyScript({
       path,
       local: input.local[path],
       base: input.base[path],
       remote: input.remote[path],
-    })
-  );
+    });
+  });
 }

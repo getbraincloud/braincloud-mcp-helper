@@ -62,7 +62,9 @@ export function createServer(): McpServer {
       title: 'Cloud-code sync status',
       description:
         'Dry-run: classify every cloud-code script for the branch (in-sync / pull / push / ' +
-        'conflict / pull-new / push-new / delete-local / delete-remote). Always safe — no writes. ' +
+        'conflict / pull-new / push-new / delete-local / delete-remote / rejected). "rejected" marks a ' +
+        'path that is not a safe local file path (e.g. a ".." folder); pull and sync skip it. ' +
+        'Always safe — no writes. ' +
         'Use a "read" ticket from getSyncTicket.',
       inputSchema: {
         rootDir: rootDirField,
@@ -90,7 +92,9 @@ export function createServer(): McpServer {
       description:
         'Apply brainCloud → local for non-conflicting changes (pull / pull-new). Conflicts and ' +
         'local-only changes are left untouched and reported in "skipped". Local deletes only happen ' +
-        'with allowDeletes=true. Use a "read" ticket from getSyncTicket.',
+        'with allowDeletes=true. A script whose path is not a safe local file path (e.g. a ".." folder) ' +
+        'is never written; it is reported in "skipped" with action "rejected". Use a "read" ticket ' +
+        'from getSyncTicket.',
       inputSchema: {
         rootDir: rootDirField,
         ticket: ticketSchema,
@@ -147,8 +151,9 @@ export function createServer(): McpServer {
         'brainCloud version history for the merge base). Cleanly-merged scripts are written locally ' +
         'and pushed; genuine conflicts get git-style <<<<<<< markers written into the file and are ' +
         'reported in "conflicted" for you to resolve, then re-run sync. Deletions (delete-local / ' +
-        'delete-remote) are applied only when allowDeletes=true. Requires a "write" ticket from ' +
-        'getSyncTicket (refused for a live-locked app).',
+        'delete-remote) are applied only when allowDeletes=true. A script whose path is not a safe ' +
+        'local file path (e.g. a ".." folder) is never written or deleted; it is reported in ' +
+        '"rejected". Requires a "write" ticket from getSyncTicket (refused for a live-locked app).',
       inputSchema: {
         rootDir: rootDirField,
         ticket: ticketSchema,
