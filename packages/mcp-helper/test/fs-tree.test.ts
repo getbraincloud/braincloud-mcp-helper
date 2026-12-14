@@ -3,7 +3,7 @@ import { promises as fs } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { parseCcjs, type ZipScript } from '@braincloud/cloudsync-core';
-import { readScriptTree, writeScript, writeScriptTree, deleteScript } from '../src/fs-tree';
+import { readScriptTree, writeScript, writeScriptTree, deleteScript, scriptFilePath } from '../src/fs-tree';
 
 let root: string;
 
@@ -88,5 +88,37 @@ describe('deleteScript', () => {
     await deleteScript(root, 'utils/a');
     await fs.access(path.join(root, 'utils')); // still present
     expect((await readScriptTree(root)).map((s) => s.path)).toEqual(['utils/b']);
+  });
+});
+
+describe('containment — paths from brainCloud never leave the sync folder', () => {
+  const UNSAFE = ['../x', '../out/x', 'a/../../x', './x', 'a/..', '..', '..\\x', 'C:/x', 'C:x', '/x', 'a//b'];
+
+  it.each(UNSAFE)('scriptFilePath refuses %s', (p) => {
+    expect(() => scriptFilePath(root, p)).toThrow(/Refusing script path/);
+  });
+
+  it('writeScript refuses a .. folder and writes nothing outside the root', async () => {
+    const proj = path.join(root, 'proj');
+    await fs.mkdir(proj);
+    await expect(writeScript(proj, { path: '../out/x', body: 'outside();' })).rejects.toThrow(
+      /Refusing script path/
+    );
+    await expect(fs.access(path.join(root, 'out'))).rejects.toThrow();
+  });
+
+  it('deleteScript refuses a .. path and leaves the file outside the root alone', async () => {
+    const proj = path.join(root, 'proj');
+    await fs.mkdir(proj);
+    const other = path.join(root, 'other.ccjs');
+    await fs.writeFile(other, 'keep();');
+    await expect(deleteScript(proj, '../other')).rejects.toThrow(/Refusing script path/);
+    expect(await fs.readFile(other, 'utf8')).toBe('keep();');
+  });
+
+  it('still resolves nested folders inside the root', () => {
+    expect(scriptFilePath(root, 'Utils/Game/saveProgress')).toBe(
+      path.join(path.resolve(root), 'utils', 'game', 'saveProgress.ccjs')
+    );
   });
 });

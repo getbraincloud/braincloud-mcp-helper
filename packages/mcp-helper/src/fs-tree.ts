@@ -1,6 +1,12 @@
 import { promises as fs, type Dirent } from 'node:fs';
 import * as path from 'node:path';
-import { buildCcjs, parseCcjs, type ScriptMetadata, type ZipScript } from '@braincloud/cloudsync-core';
+import {
+  buildCcjs,
+  parseCcjs,
+  unsafePathReason,
+  type ScriptMetadata,
+  type ZipScript,
+} from '@braincloud/cloudsync-core';
 
 /**
  * Node filesystem I/O for a local cloud-code tree. This lives in the helper (not cloudsync-core)
@@ -24,6 +30,7 @@ export async function readScriptTree(rootDir: string): Promise<ZipScript[]> {
 
 /** Write one script to `rootDir`, creating folders as needed. Returns the absolute file path. */
 export async function writeScript(rootDir: string, script: ZipScript): Promise<string> {
+  const fullPath = scriptFilePath(rootDir, script.path); // throws for an unsafe path
   const { folderPath, scriptName } = splitPath(script.path);
   const metadata: ScriptMetadata = { ...script.metadata, scriptName };
   if (folderPath) {
@@ -32,7 +39,6 @@ export async function writeScript(rootDir: string, script: ZipScript): Promise<s
     delete metadata.folderPath;
   }
 
-  const fullPath = path.join(rootDir, ...toSegments(script.path)) + '.ccjs';
   await fs.mkdir(path.dirname(fullPath), { recursive: true });
   await fs.writeFile(fullPath, buildCcjs(script.body, metadata), 'utf8');
   return fullPath;
@@ -47,9 +53,30 @@ export async function writeScriptTree(rootDir: string, scripts: ZipScript[]): Pr
 
 /** Delete a script file by logical path and prune any folders left empty (up to the root). */
 export async function deleteScript(rootDir: string, scriptPath: string): Promise<void> {
-  const fullPath = path.join(rootDir, ...toSegments(scriptPath)) + '.ccjs';
+  const fullPath = scriptFilePath(rootDir, scriptPath);
   await fs.rm(fullPath, { force: true });
   await pruneEmptyDirs(path.dirname(fullPath), rootDir);
+}
+
+/**
+ * The `.ccjs` file for a logical path, which must resolve inside `rootDir`. Logical paths come from
+ * brainCloud, so this throws for one that is unsafe (a `..` folder, a backslash, a drive letter) or
+ * that would otherwise land outside the root, rather than write or delete a file there.
+ */
+export function scriptFilePath(rootDir: string, logicalPath: string): string {
+  const unsafe = unsafePathReason(logicalPath);
+  if (unsafe) {
+    throw new Error(`Refusing script path "${logicalPath}": ${unsafe}`);
+  }
+  const root = path.resolve(rootDir);
+  const fullPath = path.resolve(root, ...toSegments(logicalPath)) + '.ccjs';
+  // Defence in depth: a path that passed unsafePathReason cannot resolve outside the root, so this
+  // only fires if that rule is ever loosened without the resolution here being rechecked.
+  const rel = path.relative(root, fullPath);
+  if (rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) {
+    throw new Error(`Refusing script path "${logicalPath}": it resolves outside the sync folder`);
+  }
+  return fullPath;
 }
 
 // --------------------------------------------------------------------------------------------
@@ -97,16 +124,19 @@ async function pruneEmptyDirs(dir: string, rootDir: string): Promise<void> {
   }
 }
 
-/** Split a logical path into a lowercased folder path and the case-preserved script name. */
+/**
+ * Split a logical path into a lowercased folder path and the case-preserved script name. Only
+ * called on a path unsafePathReason has accepted, so it has no backslash and no empty segment
+ * (and so no leading, trailing or doubled slash) to clean up.
+ */
 function splitPath(logicalPath: string): { folderPath: string; scriptName: string } {
-  const clean = logicalPath.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
-  const lastSlash = clean.lastIndexOf('/');
+  const lastSlash = logicalPath.lastIndexOf('/');
   if (lastSlash === -1) {
-    return { folderPath: '', scriptName: clean };
+    return { folderPath: '', scriptName: logicalPath };
   }
   return {
-    folderPath: clean.slice(0, lastSlash).toLowerCase(),
-    scriptName: clean.slice(lastSlash + 1),
+    folderPath: logicalPath.slice(0, lastSlash).toLowerCase(),
+    scriptName: logicalPath.slice(lastSlash + 1),
   };
 }
 

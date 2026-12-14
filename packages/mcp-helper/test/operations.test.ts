@@ -2,9 +2,10 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { promises as fs } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { buildImportZip, expandExportZip, type ZipScript } from '@braincloud/cloudsync-core';
+import { zipSync, strToU8 } from 'fflate';
+import { buildCcjs, buildImportZip, expandExportZip, getOrCreateBranchState, type ZipScript } from '@braincloud/cloudsync-core';
 import { writeScript, readScriptTree, deleteScript } from '../src/fs-tree';
-import { readConfig, readLocalState, writeConfig } from '../src/state';
+import { readConfig, readLocalState, writeConfig, writeLocalState } from '../src/state';
 import { syncStatus, pull, push, sync } from '../src/operations';
 import type { FetchLike, SyncTicket } from '../src/http';
 
@@ -36,7 +37,14 @@ interface RemoteEntry {
  * server — applies bulk imports into the remote map (bumping versions). Lets a script that is new
  * at status time become present after a push.
  */
-function fakeBuilder(initial: Record<string, RemoteEntry> = {}) {
+function fakeBuilder(
+  initial: Record<string, RemoteEntry> = {},
+  opts: {
+    exportPathOf?: (listedPath: string) => string;
+    /** Serve this zip as the export, in place of one built from the remote scripts. */
+    exportZip?: () => Uint8Array;
+  } = {}
+) {
   const remote: Record<string, RemoteEntry> = { ...initial };
   const imports: FormData[] = [];
 
@@ -66,8 +74,13 @@ function fakeBuilder(initial: Record<string, RemoteEntry> = {}) {
       return new Response(JSON.stringify({ scripts }), { status: 200 });
     }
     if (url.includes('/script?export')) {
+      if (opts.exportZip) {
+        return new Response(opts.exportZip(), { status: 200 });
+      }
       const zip = buildImportZip(
-        Object.entries(remote).map(([p, r]) => ({ path: p, body: r.body, metadata: r.metadata }))
+        Object.entries(remote).map(([p, r]) => ({
+          path: opts.exportPathOf?.(p) ?? p, body: r.body, metadata: r.metadata,
+        }))
       );
       return new Response(zip, { status: 200 });
     }
@@ -143,6 +156,7 @@ describe('pull', () => {
     const result = await pull(root, TICKET, BRANCH, { fetch, now: NOW });
 
     expect(result.pulled).toEqual(['utils/helper']);
+    expect(result.missingFromExport).toEqual([]);
     const onDisk = await readScriptTree(root);
     expect(onDisk.map((s) => s.path)).toEqual(['utils/helper']);
     expect(onDisk[0]!.metadata!.clientCallable).toBe(true);
@@ -393,5 +407,194 @@ describe('sync', () => {
     expect(r.pushed).toEqual(['localOnly']);
     expect(r.inSync).toContain('both');
     expect(b.remote.localOnly).toBeDefined(); // pushed to remote
+  });
+});
+
+describe('paths from brainCloud that would leave the sync folder', () => {
+  // brainCloud reports a script under a ".." folder.
+  const OUTSIDE_PATH = {
+    '../out/x': { scriptId: 'r0', version: 1, body: 'outside();' },
+    'utils/ok': { scriptId: 'r1', version: 1, body: 'ok();' },
+  };
+
+  let proj: string;
+  beforeEach(async () => {
+    proj = path.join(root, 'proj');
+    await fs.mkdir(proj);
+  });
+
+  it('pull writes the safe script, skips the unsafe one as rejected, and writes nothing outside', async () => {
+    const { fetch } = fakeBuilder(OUTSIDE_PATH);
+    const result = await pull(proj, TICKET, BRANCH, { fetch, now: NOW });
+
+    expect(result.pulled).toEqual(['utils/ok']);
+    expect(result.skipped).toEqual([
+      expect.objectContaining({ path: '../out/x', action: 'rejected' }),
+    ]);
+    await expect(fs.access(path.join(root, 'out'))).rejects.toThrow();
+    expect((await readScriptTree(proj)).map((s) => s.path)).toEqual(['utils/ok']);
+    expect(Object.keys((await readLocalState(proj))[BRANCH]!.scripts)).toEqual(['utils/ok']);
+  });
+
+  it('pull with allowDeletes never deletes outside the root, even for a stale base record', async () => {
+    const other = path.join(root, 'other.ccjs');
+    await fs.writeFile(other, 'keep();');
+    // A base record for "../other" as an earlier helper version could have left in .bcsync.local.
+    const { fetch } = fakeBuilder({ 'utils/ok': OUTSIDE_PATH['utils/ok'] });
+    await pull(proj, TICKET, BRANCH, { fetch, now: NOW });
+    const state = await readLocalState(proj);
+    state[BRANCH]!.scripts['../other'] = { scriptId: 'gone', version: 1, sha256: 'x' };
+    await writeLocalState(proj, state);
+
+    const result = await pull(proj, TICKET, BRANCH, { fetch, now: NOW, allowDeletes: true });
+    expect(result.deleted).toEqual([]);
+    expect(result.skipped).toContainEqual(expect.objectContaining({ path: '../other', action: 'rejected' }));
+    expect(await fs.readFile(other, 'utf8')).toBe('keep();');
+    // The stale base record is dropped, so it is not reported again.
+    expect((await readLocalState(proj))[BRANCH]!.scripts['../other']).toBeUndefined();
+    const again = await pull(proj, TICKET, BRANCH, { fetch, now: NOW, allowDeletes: true });
+    expect(again.skipped.map((s) => s.path)).not.toContain('../other');
+  });
+
+  it('sync reports the unsafe path as rejected and writes nothing outside', async () => {
+    const { fetch } = fakeBuilder(OUTSIDE_PATH);
+    const result = await sync(proj, TICKET, BRANCH, { fetch, now: NOW, allowDeletes: true });
+
+    expect(result.pulled).toEqual(['utils/ok']);
+    expect(result.rejected).toEqual(['../out/x']);
+    await expect(fs.access(path.join(root, 'out'))).rejects.toThrow();
+  });
+
+  // The version listing gives the script a safe path, but its export carries an unsafe one.
+  const exportPathOf = (p: string) => (p === 'utils/x' ? '../out/x' : p);
+  const SAFE_LISTING = { 'utils/x': { scriptId: 'r2', version: 1, body: 'x();' } };
+
+  it('pull reports a script missing from the export and the export\'s unsafe path', async () => {
+    const { fetch } = fakeBuilder(SAFE_LISTING, { exportPathOf });
+    const result = await pull(proj, TICKET, BRANCH, { fetch, now: NOW });
+
+    expect(result.pulled).toEqual([]);
+    expect(result.missingFromExport).toEqual(['utils/x']);   // as sync reports it
+    expect(result.skipped).toEqual([
+      expect.objectContaining({ path: 'utils/x', action: 'pull-new', reason: expect.stringContaining('not in its export') }),
+      expect.objectContaining({ path: '../out/x', action: 'rejected', reason: expect.stringContaining("brainCloud's export") }),
+    ]);
+    await expect(fs.access(path.join(root, 'out'))).rejects.toThrow();
+    expect(await readScriptTree(proj)).toEqual([]);
+    expect((await readLocalState(proj))[BRANCH]?.scripts['utils/x']).toBeUndefined();
+  });
+
+  it('sync reports a script missing from the export and the export\'s unsafe path', async () => {
+    const { fetch } = fakeBuilder(SAFE_LISTING, { exportPathOf });
+    const result = await sync(proj, TICKET, BRANCH, { fetch, now: NOW });
+
+    expect(result.pulled).toEqual([]);
+    expect(result.missingFromExport).toEqual(['utils/x']);
+    expect(result.rejected).toEqual(['../out/x']);
+    await expect(fs.access(path.join(root, 'out'))).rejects.toThrow();
+  });
+
+  it('sync reports a conflicted script missing from the export, not as an unresolvable conflict', async () => {
+    let redirect = false;
+    const b = fakeBuilder(SAFE_LISTING, { exportPathOf: (p) => (redirect ? exportPathOf(p) : p) });
+    await pull(proj, TICKET, BRANCH, { fetch: b.fetch, now: NOW });
+    // Both sides change, then the export starts carrying the script under an unsafe path.
+    await writeScript(proj, { path: 'utils/x', body: 'local();' });
+    b.editRemote('utils/x', 'remote();');
+    redirect = true;
+
+    const result = await sync(proj, TICKET, BRANCH, { fetch: b.fetch, now: NOW });
+    expect(result.conflicted).toEqual([]);
+    expect(result.missingFromExport).toEqual(['utils/x']);
+    expect(result.rejected).toEqual(['../out/x']);
+    expect((await readScriptTree(proj)).find((s) => s.path === 'utils/x')!.body).toBe('local();');   // no conflict markers
+    await expect(fs.access(path.join(root, 'out'))).rejects.toThrow();
+  });
+
+  it('sync reports a script deleted locally, changed remotely and missing from the export, not as a conflict', async () => {
+    let redirect = false;
+    const b = fakeBuilder(SAFE_LISTING, { exportPathOf: (p) => (redirect ? exportPathOf(p) : p) });
+    await pull(proj, TICKET, BRANCH, { fetch: b.fetch, now: NOW });
+    await deleteScript(proj, 'utils/x');
+    b.editRemote('utils/x', 'remote();');
+    redirect = true;
+
+    const result = await sync(proj, TICKET, BRANCH, { fetch: b.fetch, now: NOW, allowDeletes: true });
+    expect(result.conflicted).toEqual([]);
+    expect(result.missingFromExport).toEqual(['utils/x']);
+    expect(result.deletedRemote).toEqual([]);
+    expect(await readScriptTree(proj)).toEqual([]);
+    expect((await readLocalState(proj))[BRANCH]?.scripts['utils/x']).toBeDefined();   // kept, not settled
+  });
+
+  it('sync reports a script new on both sides and missing from the export, not as a conflict', async () => {
+    // No earlier sync, so no base record: the script was created locally and in brainCloud.
+    const { fetch } = fakeBuilder(SAFE_LISTING, { exportPathOf });
+    await writeScript(proj, { path: 'utils/x', body: 'local();' });
+
+    const result = await sync(proj, TICKET, BRANCH, { fetch, now: NOW });
+    expect(result.conflicted).toEqual([]);
+    expect(result.missingFromExport).toEqual(['utils/x']);
+    expect(result.rejected).toEqual(['../out/x']);
+    expect((await readScriptTree(proj)).find((s) => s.path === 'utils/x')!.body).toBe('local();');
+    await expect(fs.access(path.join(root, 'out'))).rejects.toThrow();
+  });
+
+  it('pull and sync report an unsafe path once when several export entries give it', async () => {
+    // Two entries whose metadata both name ../out/x
+    const entry = strToU8(buildCcjs('x();', { scriptName: 'x', folderPath: '../out' }));
+    const exportZip = () => zipSync({ 'a/x.ccjs': entry, 'b/x.ccjs': entry });
+    const listing = { 'utils/y': { scriptId: 'r3', version: 1, body: 'y();' } };
+
+    const pulled = await pull(proj, TICKET, BRANCH, { fetch: fakeBuilder(listing, { exportZip }).fetch, now: NOW });
+    expect(pulled.skipped.filter((s) => s.path === '../out/x')).toHaveLength(1);
+
+    const synced = await sync(proj, TICKET, BRANCH, { fetch: fakeBuilder(listing, { exportZip }).fetch, now: NOW });
+    expect(synced.rejected).toEqual(['../out/x']);
+    await expect(fs.access(path.join(root, 'out'))).rejects.toThrow();
+  });
+
+  it('sync does not report an unsafe path twice when the listing and the export agree', async () => {
+    const { fetch } = fakeBuilder(OUTSIDE_PATH);
+    const result = await sync(proj, TICKET, BRANCH, { fetch, now: NOW });
+    expect(result.rejected).toEqual(['../out/x']);
+    expect(result.missingFromExport).toEqual([]);
+  });
+
+  it('push drops a stale rejected base record, once the app is confirmed', async () => {
+    // Only a "../other" record, as an earlier helper could have left, and no committed mapping.
+    const state = await readLocalState(proj);
+    getOrCreateBranchState(state, BRANCH).scripts['../other'] = { scriptId: 'gone', version: 1, sha256: 'x' };
+    await writeLocalState(proj, state);
+    const { fetch } = fakeBuilder({});
+
+    // the record is still history of syncing with some app, so a ticket cannot bind the folder unconfirmed
+    await expect(push(proj, TICKET, BRANCH, { fetch, now: NOW })).rejects.toThrow(/cannot be verified|confirmAppName/);
+    expect((await readLocalState(proj))[BRANCH]!.scripts['../other']).toBeDefined();
+
+    const result = await push(proj, TICKET, BRANCH, { fetch, now: NOW, confirmAppName: 'MyApp' });
+    expect(result.pushed).toEqual([]);
+    expect(result.skipped).toContainEqual(expect.objectContaining({ path: '../other', action: 'rejected' }));
+    expect((await readLocalState(proj))[BRANCH]!.scripts['../other']).toBeUndefined();
+    const again = await push(proj, TICKET, BRANCH, { fetch, now: NOW });
+    expect(again.skipped.map((s) => s.path)).not.toContain('../other');
+  });
+
+  it('push drops a stale rejected base record when it also pushes', async () => {
+    await writeScript(proj, { path: 'localOnly', body: 'l();' });
+    const state = await readLocalState(proj);
+    getOrCreateBranchState(state, BRANCH).scripts['../other'] = { scriptId: 'gone', version: 1, sha256: 'x' };
+    await writeLocalState(proj, state);
+    const { fetch } = fakeBuilder({});
+
+    const result = await push(proj, TICKET, BRANCH, { fetch, now: NOW, confirmAppName: 'MyApp' });
+    expect(result.pushed).toEqual(['localOnly']);
+    expect(Object.keys((await readLocalState(proj))[BRANCH]!.scripts)).toEqual(['localOnly']);
+  });
+
+  it('status classifies the unsafe path as rejected', async () => {
+    const { fetch } = fakeBuilder(OUTSIDE_PATH);
+    const plan = await syncStatus(proj, TICKET, BRANCH, { fetch });
+    expect(plan.find((p) => p.path === '../out/x')!.action).toBe('rejected');
   });
 });
