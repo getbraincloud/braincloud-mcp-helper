@@ -507,7 +507,7 @@ describe('paths from brainCloud that would leave the sync folder', () => {
     expect(result.conflicted).toEqual([]);
     expect(result.missingFromExport).toEqual(['utils/x']);
     expect(result.rejected).toEqual(['../out/x']);
-    expect((await readScriptTree(proj)).find((s) => s.path === 'utils/x')!.body).toContain('local();');
+    expect((await readScriptTree(proj)).find((s) => s.path === 'utils/x')!.body).toBe('local();');   // no conflict markers
     await expect(fs.access(path.join(root, 'out'))).rejects.toThrow();
   });
 

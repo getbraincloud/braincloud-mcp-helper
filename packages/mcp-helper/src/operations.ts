@@ -57,8 +57,9 @@ export interface PullResult {
   deleted: string[];
   skipped: ScriptStatus[];
   /**
-   * Listed by brainCloud as new or changed, but not in its export under that path, so not written.
-   * As in SyncResult. These paths are also in `skipped`, with a reason saying so.
+   * To be pulled (new or changed in brainCloud only), but not in brainCloud's export under that
+   * path, so not written. These paths are also in `skipped`, with a reason saying so. Unlike
+   * SyncResult's, conflicts are not included: pull leaves every conflict in `skipped`.
    */
   missingFromExport: string[];
 }
