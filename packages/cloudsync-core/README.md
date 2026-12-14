@@ -51,7 +51,15 @@ import { classifyScripts } from '@braincloud/cloudsync-core';
 const statuses = classifyScripts({ local, base, remote });
 // → [{ path, action, reason }], action ∈
 //   in-sync | pull | push | pull-new | push-new | converged | conflict | delete-local | delete-remote
+//   | rejected
 ```
+
+A path that is not a safe local file path is classified `rejected` whatever its state, and
+`expandExportZip` drops it (`readExportZip` also returns the dropped paths, so a host can
+report them). That is a path with an empty segment, a segment made only of dots
+and spaces (`.`, `..`), a backslash, a colon or a NUL; `unsafePathReason` is the definitive
+rule. It applies to local files too. A host must never write or delete a file for a rejected
+path. The helper's pull, push and sync also drop the helper's base record for one (its `scripts` entry in `.bcsync.local`).
 
 Cheap diff: remote-changed = `remote.version !== base.version`; local-changed =
 `local.hash !== base.sha256`. Remote content is only needed to distinguish `conflict` from

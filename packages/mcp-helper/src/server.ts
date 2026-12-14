@@ -5,7 +5,7 @@ import { currentBranch, resolveSyncRoot, NO_GIT_BRANCH } from './state.js';
 import { pull, push, sync, syncStatus, type SyncOptions } from './operations.js';
 import type { SyncTicket } from './http.js';
 
-export const HELPER_VERSION = '0.3.0';
+export const HELPER_VERSION = '6.1.0';
 
 /**
  * The sync ticket, as vended by the hosted braincloud-mcp's `getSyncTicket` tool. The helper
@@ -62,7 +62,9 @@ export function createServer(): McpServer {
       title: 'Cloud-code sync status',
       description:
         'Dry-run: classify every cloud-code script for the branch (in-sync / pull / push / ' +
-        'conflict / pull-new / push-new / delete-local / delete-remote). Always safe — no writes. ' +
+        'conflict / pull-new / push-new / delete-local / delete-remote / rejected). "rejected" marks a ' +
+        'path that is not a safe local file path (e.g. a ".." folder); pull and sync skip it. ' +
+        'Always safe — no writes. ' +
         'Use a "read" ticket from getSyncTicket.',
       inputSchema: {
         rootDir: rootDirField,
@@ -90,7 +92,10 @@ export function createServer(): McpServer {
       description:
         'Apply brainCloud → local for non-conflicting changes (pull / pull-new). Conflicts and ' +
         'local-only changes are left untouched and reported in "skipped". Local deletes only happen ' +
-        'with allowDeletes=true. Use a "read" ticket from getSyncTicket.',
+        'with allowDeletes=true. A script whose path is not a safe local file path (e.g. a ".." folder) ' +
+        'is never written; it is reported in "skipped" with action "rejected". A changed script ' +
+        'missing from brainCloud\'s export is listed in "missingFromExport", and stays in "skipped" ' +
+        'with a reason saying so. Use a "read" ticket from getSyncTicket.',
       inputSchema: {
         rootDir: rootDirField,
         ticket: ticketSchema,
@@ -119,8 +124,9 @@ export function createServer(): McpServer {
       description:
         'Apply local → brainCloud for non-conflicting changes (push / push-new) via one bulk ' +
         'import (mode addAndUpdateOnly — never deletes). Conflicts and remote-only changes are left ' +
-        'untouched and reported in "skipped". Requires a "write" ticket from getSyncTicket (the ' +
-        'hosted MCP refuses a write ticket for a live-locked app).',
+        'untouched and reported in "skipped". A path that is not a safe local file path is reported ' +
+        'in "skipped" with action "rejected" and its base record is dropped. Requires a "write" ' +
+        'ticket from getSyncTicket (the hosted MCP refuses a write ticket for a live-locked app).',
       inputSchema: {
         rootDir: rootDirField,
         ticket: ticketSchema,
@@ -147,8 +153,11 @@ export function createServer(): McpServer {
         'brainCloud version history for the merge base). Cleanly-merged scripts are written locally ' +
         'and pushed; genuine conflicts get git-style <<<<<<< markers written into the file and are ' +
         'reported in "conflicted" for you to resolve, then re-run sync. Deletions (delete-local / ' +
-        'delete-remote) are applied only when allowDeletes=true. Requires a "write" ticket from ' +
-        'getSyncTicket (refused for a live-locked app).',
+        'delete-remote) are applied only when allowDeletes=true. A script whose path is not a safe ' +
+        'local file path (e.g. a ".." folder) is never written or deleted; it is reported in ' +
+        '"rejected". A changed script missing from brainCloud\'s export is reported in ' +
+        '"missingFromExport". Requires a "write" ticket from getSyncTicket (refused for a ' +
+        'live-locked app).',
       inputSchema: {
         rootDir: rootDirField,
         ticket: ticketSchema,
