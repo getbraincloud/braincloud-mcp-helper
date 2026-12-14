@@ -148,6 +148,7 @@ describe('pull', () => {
     const result = await pull(root, TICKET, BRANCH, { fetch, now: NOW });
 
     expect(result.pulled).toEqual(['utils/helper']);
+    expect(result.missingFromExport).toEqual([]);
     const onDisk = await readScriptTree(root);
     expect(onDisk.map((s) => s.path)).toEqual(['utils/helper']);
     expect(onDisk[0]!.metadata!.clientCallable).toBe(true);
@@ -465,6 +466,7 @@ describe('paths from brainCloud that would leave the sync folder', () => {
     const result = await pull(proj, TICKET, BRANCH, { fetch, now: NOW });
 
     expect(result.pulled).toEqual([]);
+    expect(result.missingFromExport).toEqual(['utils/x']);   // as sync reports it
     expect(result.skipped).toEqual([
       expect.objectContaining({ path: 'utils/x', action: 'pull-new', reason: expect.stringContaining('not in its export') }),
       expect.objectContaining({ path: '../out/x', action: 'rejected', reason: expect.stringContaining("brainCloud's export") }),

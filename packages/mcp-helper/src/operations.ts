@@ -56,6 +56,11 @@ export interface PullResult {
   pulled: string[];
   deleted: string[];
   skipped: ScriptStatus[];
+  /**
+   * Listed by brainCloud as new or changed, but not in its export under that path, so not written.
+   * As in SyncResult. These paths are also in `skipped`, with a reason saying so.
+   */
+  missingFromExport: string[];
 }
 
 export interface PushResult {
@@ -105,6 +110,7 @@ export async function pull(
   // How a skipped path is reported when the plan's own status would hide why it was not written.
   const reported = new Map<string, ScriptStatus>();
   const exportRejected: ScriptStatus[] = [];
+  const missingFromExport: string[] = [];
 
   if (toPull.size > 0) {
     const exported = readExportZip(await exportScriptsZip(ticket, options));
@@ -117,6 +123,7 @@ export async function pull(
         // listed but absent from the export (or there under an unsafe path) — never write a blank
         const status = plan.find((p) => p.path === path)!;
         reported.set(path, { ...status, reason: NOT_IN_EXPORT_REASON });
+        missingFromExport.push(path);
         continue;
       }
       await writeScript(rootDir, script);
@@ -142,7 +149,7 @@ export async function pull(
 
   const applied = new Set([...pulled, ...deleted]);
   const skipped = plan.filter((p) => !applied.has(p.path)).map((p) => reported.get(p.path) ?? p);
-  return { pulled, deleted, skipped: [...skipped, ...exportRejected] };
+  return { pulled, deleted, skipped: [...skipped, ...exportRejected], missingFromExport };
 }
 
 /**
