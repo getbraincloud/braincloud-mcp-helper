@@ -30,6 +30,7 @@ export async function readScriptTree(rootDir: string): Promise<ZipScript[]> {
 
 /** Write one script to `rootDir`, creating folders as needed. Returns the absolute file path. */
 export async function writeScript(rootDir: string, script: ZipScript): Promise<string> {
+  const fullPath = scriptFilePath(rootDir, script.path); // throws for an unsafe path
   const { folderPath, scriptName } = splitPath(script.path);
   const metadata: ScriptMetadata = { ...script.metadata, scriptName };
   if (folderPath) {
@@ -38,7 +39,6 @@ export async function writeScript(rootDir: string, script: ZipScript): Promise<s
     delete metadata.folderPath;
   }
 
-  const fullPath = scriptFilePath(rootDir, script.path);
   await fs.mkdir(path.dirname(fullPath), { recursive: true });
   await fs.writeFile(fullPath, buildCcjs(script.body, metadata), 'utf8');
   return fullPath;
@@ -70,8 +70,10 @@ export function scriptFilePath(rootDir: string, logicalPath: string): string {
   }
   const root = path.resolve(rootDir);
   const fullPath = path.resolve(root, ...toSegments(logicalPath)) + '.ccjs';
+  // Defence in depth: a path that passed unsafePathReason cannot resolve outside the root, so this
+  // only fires if that rule is ever loosened without the resolution here being rechecked.
   const rel = path.relative(root, fullPath);
-  if (rel === '' || rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) {
+  if (rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) {
     throw new Error(`Refusing script path "${logicalPath}": it resolves outside the sync folder`);
   }
   return fullPath;
@@ -122,16 +124,19 @@ async function pruneEmptyDirs(dir: string, rootDir: string): Promise<void> {
   }
 }
 
-/** Split a logical path into a lowercased folder path and the case-preserved script name. */
+/**
+ * Split a logical path into a lowercased folder path and the case-preserved script name. Only
+ * called on a path unsafePathReason has accepted, so it has no backslash and no empty segment
+ * (and so no leading, trailing or doubled slash) to clean up.
+ */
 function splitPath(logicalPath: string): { folderPath: string; scriptName: string } {
-  const clean = logicalPath.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
-  const lastSlash = clean.lastIndexOf('/');
+  const lastSlash = logicalPath.lastIndexOf('/');
   if (lastSlash === -1) {
-    return { folderPath: '', scriptName: clean };
+    return { folderPath: '', scriptName: logicalPath };
   }
   return {
-    folderPath: clean.slice(0, lastSlash).toLowerCase(),
-    scriptName: clean.slice(lastSlash + 1),
+    folderPath: logicalPath.slice(0, lastSlash).toLowerCase(),
+    scriptName: logicalPath.slice(lastSlash + 1),
   };
 }
 

@@ -2,9 +2,9 @@ import {
   buildImportZip,
   classifyScripts,
   computeSyncHash,
-  expandExportZip,
   getOrCreateBranchState,
   merge3,
+  readExportZip,
   removeBranchScript,
   upsertBranchScript,
   type BcSyncLocal,
@@ -102,14 +102,22 @@ export async function pull(
   const local = await readLocalState(rootDir);
   const pulled: string[] = [];
   const deleted: string[] = [];
+  // How a skipped path is reported when the plan's own status would hide why it was not written.
+  const reported = new Map<string, ScriptStatus>();
+  const exportRejected: ScriptStatus[] = [];
 
   if (toPull.size > 0) {
-    const remoteContent = byPath(expandExportZip(await exportScriptsZip(ticket, options)));
+    const exported = readExportZip(await exportScriptsZip(ticket, options));
+    const remoteContent = byPath(exported.scripts);
     const remoteMeta = byPathRemote(await listRemoteScripts(ticket, options));
+    exportRejected.push(...exportRejectedStatuses(exported.rejected, plan));
     for (const path of toPull) {
       const script = remoteContent.get(path);
       if (!script) {
-        continue; // listed but absent from export — skip rather than write a blank
+        // listed but absent from the export (or there under an unsafe path) — never write a blank
+        const status = plan.find((p) => p.path === path)!;
+        reported.set(path, { ...status, reason: NOT_IN_EXPORT_REASON });
+        continue;
       }
       await writeScript(rootDir, script);
       upsertBranchScript(local, branch, path, {
@@ -127,18 +135,14 @@ export async function pull(
     deleted.push(path);
   }
 
-  // A rejected path is never synced, so a base record for it (left by an earlier helper) is dropped.
-  for (const p of plan) {
-    if (p.action === 'rejected') {
-      removeBranchScript(local, branch, p.path);
-    }
-  }
+  dropRejectedBaseRecords(local, branch, plan);
 
   touch(local, branch, options);
   await writeLocalState(rootDir, local);
 
   const applied = new Set([...pulled, ...deleted]);
-  return { pulled, deleted, skipped: plan.filter((p) => !applied.has(p.path)) };
+  const skipped = plan.filter((p) => !applied.has(p.path)).map((p) => reported.get(p.path) ?? p);
+  return { pulled, deleted, skipped: [...skipped, ...exportRejected] };
 }
 
 /**
@@ -156,6 +160,11 @@ export async function push(
   await recordBranchMapping(rootDir, branch, ticket);
   const toPush = plan.filter((p) => p.action === 'push' || p.action === 'push-new').map((p) => p.path);
   if (toPush.length === 0) {
+    if (plan.some((p) => p.action === 'rejected')) {
+      const local = await readLocalState(rootDir);
+      dropRejectedBaseRecords(local, branch, plan);
+      await writeLocalState(rootDir, local);
+    }
     return { pushed: [], importSummary: null, skipped: plan };
   }
 
@@ -180,6 +189,7 @@ export async function push(
     });
     pushed.push(path);
   }
+  dropRejectedBaseRecords(local, branch, plan);
 
   touch(local, branch, options);
   await writeLocalState(rootDir, local);
@@ -202,8 +212,17 @@ export interface SyncResult {
   deletedLocal: string[];
   deletedRemote: string[];
   inSync: string[];
-  /** Paths that are not safe local file paths (e.g. a `..` folder from brainCloud); never written or deleted. */
+  /**
+   * Paths that are not safe local file paths (e.g. a `..` folder from brainCloud); never written or
+   * deleted. Includes a path brainCloud's export carries for a script even when its version listing
+   * gives that script a safe one.
+   */
   rejected: string[];
+  /**
+   * Listed by brainCloud as changed (on its own, or as a conflict with a local change), but not in
+   * its export under that path, so not written or merged.
+   */
+  missingFromExport: string[];
   /** The bulk-import summary, if any push/push-new scripts were uploaded. */
   importSummary: unknown;
 }
@@ -232,13 +251,15 @@ export async function sync(
   const needsRemoteBodies = plan.some((p) =>
     p.action === 'pull' || p.action === 'pull-new' || p.action === 'conflict'
   );
-  const remoteBodies = needsRemoteBodies
-    ? byPath(expandExportZip(await exportScriptsZip(ticket, options)))
-    : new Map<string, ZipScript>();
+  const exported = needsRemoteBodies
+    ? readExportZip(await exportScriptsZip(ticket, options))
+    : { scripts: [], rejected: [] };
+  const remoteBodies = byPath(exported.scripts);
 
   const result: SyncResult = {
     pulled: [], pushed: [], merged: [], converged: [], conflicted: [],
-    deletedLocal: [], deletedRemote: [], inSync: [], rejected: [], importSummary: null,
+    deletedLocal: [], deletedRemote: [], inSync: [], rejected: [], missingFromExport: [],
+    importSummary: null,
   };
   const pushPaths: string[] = [];
   const settled = new Set<string>(); // paths whose base should be refreshed at the end
@@ -263,6 +284,8 @@ export async function sync(
           await writeScript(rootDir, rs);
           result.pulled.push(path);
           settled.add(path);
+        } else {
+          result.missingFromExport.push(path);
         }
         break;
       }
@@ -296,6 +319,12 @@ export async function sync(
         const remoteS = remoteBodies.get(path);
         const meta = remoteMeta.get(path);
         const baseRec = baseScripts[path];
+        // Listed remotely but absent from the export (or there under an unsafe path): there is no
+        // remote body to merge, and no conflict the developer could resolve, so say so instead.
+        if (localS && meta && baseRec && !remoteS) {
+          result.missingFromExport.push(path);
+          break;
+        }
         // delete/modify conflict (one side gone) — can't auto-merge; leave for the developer.
         if (!localS || !remoteS || !meta || !baseRec) {
           result.conflicted.push(path);
@@ -333,6 +362,10 @@ export async function sync(
       default:
         break;
     }
+  }
+
+  for (const status of exportRejectedStatuses(exported.rejected, plan)) {
+    result.rejected.push(status.path);
   }
 
   // One bulk import for all plain pushes (addAndUpdateOnly never deletes).
@@ -389,6 +422,36 @@ function remoteVersionMap(scripts: RemoteScript[]): Record<string, { version: nu
   return out;
 }
 
+const NOT_IN_EXPORT_REASON =
+  'listed by brainCloud as changed, but not in its export under this path, so it was not written';
+
+/** A rejected path is never synced, so drop any base record an earlier helper left for it. */
+function dropRejectedBaseRecords(local: BcSyncLocal, branch: string, plan: ScriptStatus[]): void {
+  for (const p of plan) {
+    if (p.action === 'rejected') {
+      removeBranchScript(local, branch, p.path);
+    }
+  }
+}
+
+/**
+ * Statuses for the export's unsafe paths that the plan does not already report as rejected: the
+ * export can carry an unsafe path for a script its version listing gives a safe one.
+ */
+function exportRejectedStatuses(
+  rejected: { path: string; reason: string }[],
+  plan: ScriptStatus[]
+): ScriptStatus[] {
+  const inPlan = new Set(plan.filter((p) => p.action === 'rejected').map((p) => p.path));
+  return rejected
+    .filter((r) => !inPlan.has(r.path))
+    .map((r) => ({
+      path: r.path,
+      action: 'rejected' as const,
+      reason: `${r.reason} in brainCloud's export, so it is not a safe local file path and is skipped`,
+    }));
+}
+
 function byPath(scripts: ZipScript[]): Map<string, ZipScript> {
   return new Map(scripts.map((s) => [s.path, s]));
 }
@@ -439,6 +502,8 @@ async function assertAppGuard(
     return;
   }
   const base = (await readLocalState(rootDir))[branch]?.scripts ?? {};
+  // any record counts, even one for an unsafe path that an earlier helper wrote: it is still history
+  // of syncing this folder with some app, and the confirmation is only needed once
   const previouslySynced = Object.keys(base).length > 0;
   if (previouslySynced && options.confirmAppName !== ticket.appName) {
     throw unverifiedAppError(branch, appId, ticket.appName);

@@ -6,6 +6,14 @@
  * Windows), colon (a Windows drive, `C:/x` or `C:x`) or NUL. Joining a safe path onto a sync root
  * stays inside the root as a path string; symlinks inside the root are the user's own and are not
  * resolved here.
+ *
+ * The rule is the same on every platform: a sync folder is often a git repo that is also checked out
+ * on Windows. brainCloud has never allowed a colon or backslash in a script or folder name it
+ * creates, and refuses them on import too.
+ *
+ * This is a containment rule only. It does not make every safe path a good Windows file name: a
+ * segment with a trailing dot or space (`utils.`), or a reserved device name (`nul`, `com1`), stays
+ * inside the root but can collide with another script's file there.
  */
 
 /** Why `logicalPath` is unsafe to turn into a local file path, or `undefined` when it is safe. */
@@ -24,7 +32,8 @@ export function unsafePathReason(logicalPath: string): string | undefined {
       return 'path has an empty segment';
     }
     if (/^[. ]+$/.test(segment)) {
-      // ".", "..", and on Windows (which drops trailing dots and spaces) anything that could act like them
+      // ".", "..", and variants such as ".. " or "...", which Windows can resolve like "." or ".."
+      // once it drops trailing dots and spaces
       return `path has a "${segment}" segment`;
     }
   }

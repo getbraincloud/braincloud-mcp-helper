@@ -55,10 +55,11 @@ const statuses = classifyScripts({ local, base, remote });
 ```
 
 A path that is not a safe local file path is classified `rejected` whatever its state, and
-`expandExportZip` drops it. That is a path with an empty segment, a segment made only of dots
+`expandExportZip` drops it (`readExportZip` also returns the dropped paths, so a host can
+report them). That is a path with an empty segment, a segment made only of dots
 and spaces (`.`, `..`), a backslash, a colon or a NUL; `unsafePathReason` is the definitive
 rule. It applies to local files too. A host must never write or delete a file for a rejected
-path. The helper's pull and sync also drop any base record for one.
+path. The helper's pull, push and sync also drop any base record for one.
 
 Cheap diff: remote-changed = `remote.version !== base.version`; local-changed =
 `local.hash !== base.sha256`. Remote content is only needed to distinguish `conflict` from

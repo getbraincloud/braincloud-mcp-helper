@@ -3,6 +3,7 @@ import { zipSync, strToU8, strFromU8, unzipSync } from 'fflate';
 import {
   buildImportZip,
   expandExportZip,
+  readExportZip,
   parseCcjs,
   META_MARKER,
   buildCcjs,
@@ -123,5 +124,22 @@ describe('expandExportZip — unsafe paths', () => {
   ])('skips a %s from the metadata block', (_label, meta) => {
     const zip = zipSync({ 'y.ccjs': strToU8(block(meta)), 'good.ccjs': strToU8('main();') });
     expect(expandExportZip(zip).map((s) => s.path)).toEqual(['good']);
+  });
+});
+
+describe('readExportZip', () => {
+  it('returns the scripts expandExportZip keeps, and the unsafe paths it drops with a reason', () => {
+    const zip = buildImportZip([
+      { path: '../out/x', body: 'outside();' },
+      { path: 'utils/ok', body: 'ok();' },
+    ]);
+    const { scripts, rejected } = readExportZip(zip);
+    expect(scripts.map((s) => s.path)).toEqual(['utils/ok']);
+    expect(rejected).toEqual([{ path: '../out/x', reason: 'path has a ".." segment' }]);
+  });
+
+  it('returns no rejected paths for a safe export', () => {
+    const zip = buildImportZip([{ path: 'utils/ok', body: 'ok();' }]);
+    expect(readExportZip(zip).rejected).toEqual([]);
   });
 });

@@ -45,7 +45,7 @@ export {
   type ScriptStatus,
 } from './sync';
 
-export { buildImportZip, expandExportZip, type ZipScript } from './zip';
+export { buildImportZip, expandExportZip, readExportZip, type RejectedZipScript, type ZipScript } from './zip';
 
 export { unsafePathReason, isSafeLogicalPath } from './paths';
 

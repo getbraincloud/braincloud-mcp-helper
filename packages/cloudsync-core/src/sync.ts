@@ -46,11 +46,18 @@ export interface ScriptStatus {
 /**
  * Classify a single script into a sync action. When both sides changed, a definitive
  * CONVERGED verdict requires `remote.hash`; without it we conservatively report CONFLICT
- * (the caller can fetch remote content and re-classify to confirm).
+ * (the caller can fetch remote content and re-classify to confirm). A path that is not safe to turn
+ * into a local file path (see `unsafePathReason`) is `rejected`, whatever its state, so no caller
+ * writes or deletes a file for it.
  */
 export function classifyScript(cmp: ScriptComparison): ScriptStatus {
   const { path, local, base, remote } = cmp;
   const status = (action: SyncAction, reason: string): ScriptStatus => ({ path, action, reason });
+
+  const unsafe = unsafePathReason(path);
+  if (unsafe) {
+    return status('rejected', `${unsafe}, so it is not a safe local file path and is skipped`);
+  }
 
   // --- No BASE: never synced before; presence decides. -------------------------------------
   if (!base) {
@@ -111,9 +118,8 @@ export function classifyScript(cmp: ScriptComparison): ScriptStatus {
 
 /**
  * Classify every script across the union of local files, base records and remote scripts.
- * Results are returned in stable (sorted-by-path) order. A path that is not safe to turn into a
- * local file path (see `isSafeLogicalPath`) is classified `rejected`, whatever its state, so no
- * caller writes or deletes a file for it.
+ * Results are returned in stable (sorted-by-path) order. An unsafe path is classified `rejected`,
+ * as `classifyScript` does.
  */
 export function classifyScripts(input: {
   local: Record<string, { hash: string }>;
@@ -126,16 +132,12 @@ export function classifyScripts(input: {
     ...Object.keys(input.remote),
   ]);
 
-  return [...paths].sort().map((path): ScriptStatus => {
-    const unsafe = unsafePathReason(path);
-    if (unsafe) {
-      return { path, action: 'rejected', reason: `${unsafe}, so it is not a safe local file path and is skipped` };
-    }
-    return classifyScript({
+  return [...paths].sort().map((path): ScriptStatus =>
+    classifyScript({
       path,
       local: input.local[path],
       base: input.base[path],
       remote: input.remote[path],
-    });
-  });
+    })
+  );
 }

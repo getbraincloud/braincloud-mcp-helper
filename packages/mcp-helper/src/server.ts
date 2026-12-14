@@ -93,8 +93,9 @@ export function createServer(): McpServer {
         'Apply brainCloud → local for non-conflicting changes (pull / pull-new). Conflicts and ' +
         'local-only changes are left untouched and reported in "skipped". Local deletes only happen ' +
         'with allowDeletes=true. A script whose path is not a safe local file path (e.g. a ".." folder) ' +
-        'is never written; it is reported in "skipped" with action "rejected". Use a "read" ticket ' +
-        'from getSyncTicket.',
+        'is never written; it is reported in "skipped" with action "rejected". A changed script ' +
+        'missing from brainCloud\'s export stays in "skipped" with a reason saying so. Use a "read" ' +
+        'ticket from getSyncTicket.',
       inputSchema: {
         rootDir: rootDirField,
         ticket: ticketSchema,
@@ -153,7 +154,9 @@ export function createServer(): McpServer {
         'reported in "conflicted" for you to resolve, then re-run sync. Deletions (delete-local / ' +
         'delete-remote) are applied only when allowDeletes=true. A script whose path is not a safe ' +
         'local file path (e.g. a ".." folder) is never written or deleted; it is reported in ' +
-        '"rejected". Requires a "write" ticket from getSyncTicket (refused for a live-locked app).',
+        '"rejected". A changed script missing from brainCloud\'s export is reported in ' +
+        '"missingFromExport". Requires a "write" ticket from getSyncTicket (refused for a ' +
+        'live-locked app).',
       inputSchema: {
         rootDir: rootDirField,
         ticket: ticketSchema,

@@ -1,6 +1,6 @@
 import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate';
 import { buildCcjs, parseCcjs, type ScriptMetadata } from './metadata';
-import { isSafeLogicalPath } from './paths';
+import { unsafePathReason } from './paths';
 
 /**
  * A script in its on-disk/logical form for zipping. `path` is the full logical path including the
@@ -50,11 +50,29 @@ export function buildImportZip(scripts: ZipScript[]): Uint8Array {
  * `folderPath` + `scriptName` when present, otherwise derived from the entry path. Directories,
  * hidden files and non-script entries are skipped, and so is any script whose logical path is not
  * safe to write locally (see `isSafeLogicalPath`): a `..` folder, for example. The version listing
- * normally carries the same path, and `classifyScripts` reports it as `rejected` there.
+ * normally carries the same path, and `classifyScripts` reports it as `rejected` there. To learn
+ * which scripts were dropped as unsafe, use {@link readExportZip}.
  */
 export function expandExportZip(data: Uint8Array): ZipScript[] {
+  return readExportZip(data).scripts;
+}
+
+/** A script in an export zip whose logical path is not safe to write locally. */
+export interface RejectedZipScript {
+  path: string;
+  reason: string;
+}
+
+/**
+ * {@link expandExportZip}, plus the scripts it dropped because their logical path is not safe to
+ * write locally. A host reports those as rejected, so a script that is listed but cannot be written
+ * is never silently skipped. The export's path can differ from the version listing's for the same
+ * script, so a host should not assume a rejected path also appears in its listing.
+ */
+export function readExportZip(data: Uint8Array): { scripts: ZipScript[]; rejected: RejectedZipScript[] } {
   const entries = unzipSync(data);
   const scripts: ZipScript[] = [];
+  const rejected: RejectedZipScript[] = [];
 
   for (const [entryName, bytes] of Object.entries(entries)) {
     if (entryName.endsWith('/')) {
@@ -77,13 +95,18 @@ export function expandExportZip(data: Uint8Array): ZipScript[] {
         : fromEntry.folderPath;
 
     const path = folderPath ? `${folderPath}/${scriptName}` : scriptName;
-    if (!isSafeLogicalPath(path)) {
-      continue; // would resolve outside the sync folder
+    const unsafe = unsafePathReason(path);
+    if (unsafe) {
+      rejected.push({ path, reason: unsafe }); // would resolve outside the sync folder
+      continue;
     }
     scripts.push({ path, body: parsed.body, metadata: parsed.metadata });
   }
 
-  return scripts.sort((a, b) => a.path.localeCompare(b.path));
+  return {
+    scripts: scripts.sort((a, b) => a.path.localeCompare(b.path)),
+    rejected: rejected.sort((a, b) => a.path.localeCompare(b.path)),
+  };
 }
 
 // --------------------------------------------------------------------------------------------
