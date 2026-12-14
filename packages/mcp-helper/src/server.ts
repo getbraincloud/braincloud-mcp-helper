@@ -94,8 +94,8 @@ export function createServer(): McpServer {
         'local-only changes are left untouched and reported in "skipped". Local deletes only happen ' +
         'with allowDeletes=true. A script whose path is not a safe local file path (e.g. a ".." folder) ' +
         'is never written; it is reported in "skipped" with action "rejected". A changed script ' +
-        'missing from brainCloud\'s export stays in "skipped" with a reason saying so. Use a "read" ' +
-        'ticket from getSyncTicket.',
+        'missing from brainCloud\'s export is listed in "missingFromExport", and stays in "skipped" ' +
+        'with a reason saying so. Use a "read" ticket from getSyncTicket.',
       inputSchema: {
         rootDir: rootDirField,
         ticket: ticketSchema,
