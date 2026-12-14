@@ -328,7 +328,8 @@ export async function sync(
         const baseRec = baseScripts[path];
         // Listed remotely but absent from the export (or there under an unsafe path): there is no
         // remote body to merge, and no conflict the developer could resolve, so say so instead.
-        if (localS && meta && baseRec && !remoteS) {
+        // With or without a base record: a script new on both sides is the same case.
+        if (localS && meta && !remoteS) {
           result.missingFromExport.push(path);
           break;
         }
@@ -449,9 +450,10 @@ function exportRejectedStatuses(
   rejected: { path: string; reason: string }[],
   plan: ScriptStatus[]
 ): ScriptStatus[] {
-  const inPlan = new Set(plan.filter((p) => p.action === 'rejected').map((p) => p.path));
+  // skip paths the plan already rejects, and report each path once even if several entries give it
+  const seen = new Set(plan.filter((p) => p.action === 'rejected').map((p) => p.path));
   return rejected
-    .filter((r) => !inPlan.has(r.path))
+    .filter((r) => !seen.has(r.path) && seen.add(r.path))
     .map((r) => ({
       path: r.path,
       action: 'rejected' as const,

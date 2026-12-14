@@ -2,7 +2,8 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { promises as fs } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { buildImportZip, expandExportZip, getOrCreateBranchState, type ZipScript } from '@braincloud/cloudsync-core';
+import { zipSync, strToU8 } from 'fflate';
+import { buildCcjs, buildImportZip, expandExportZip, getOrCreateBranchState, type ZipScript } from '@braincloud/cloudsync-core';
 import { writeScript, readScriptTree, deleteScript } from '../src/fs-tree';
 import { readConfig, readLocalState, writeConfig, writeLocalState } from '../src/state';
 import { syncStatus, pull, push, sync } from '../src/operations';
@@ -38,7 +39,11 @@ interface RemoteEntry {
  */
 function fakeBuilder(
   initial: Record<string, RemoteEntry> = {},
-  opts: { exportPathOf?: (listedPath: string) => string } = {}
+  opts: {
+    exportPathOf?: (listedPath: string) => string;
+    /** Serve this zip as the export, in place of one built from the remote scripts. */
+    exportZip?: () => Uint8Array;
+  } = {}
 ) {
   const remote: Record<string, RemoteEntry> = { ...initial };
   const imports: FormData[] = [];
@@ -69,6 +74,9 @@ function fakeBuilder(
       return new Response(JSON.stringify({ scripts }), { status: 200 });
     }
     if (url.includes('/script?export')) {
+      if (opts.exportZip) {
+        return new Response(opts.exportZip(), { status: 200 });
+      }
       const zip = buildImportZip(
         Object.entries(remote).map(([p, r]) => ({
           path: opts.exportPathOf?.(p) ?? p, body: r.body, metadata: r.metadata,
@@ -500,6 +508,33 @@ describe('paths from brainCloud that would leave the sync folder', () => {
     expect(result.missingFromExport).toEqual(['utils/x']);
     expect(result.rejected).toEqual(['../out/x']);
     expect((await readScriptTree(proj)).find((s) => s.path === 'utils/x')!.body).toContain('local();');
+    await expect(fs.access(path.join(root, 'out'))).rejects.toThrow();
+  });
+
+  it('sync reports a script new on both sides and missing from the export, not as a conflict', async () => {
+    // No earlier sync, so no base record: the script was created locally and in brainCloud.
+    const { fetch } = fakeBuilder(SAFE_LISTING, { exportPathOf });
+    await writeScript(proj, { path: 'utils/x', body: 'local();' });
+
+    const result = await sync(proj, TICKET, BRANCH, { fetch, now: NOW });
+    expect(result.conflicted).toEqual([]);
+    expect(result.missingFromExport).toEqual(['utils/x']);
+    expect(result.rejected).toEqual(['../out/x']);
+    expect((await readScriptTree(proj)).find((s) => s.path === 'utils/x')!.body).toBe('local();');
+    await expect(fs.access(path.join(root, 'out'))).rejects.toThrow();
+  });
+
+  it('pull and sync report an unsafe path once when several export entries give it', async () => {
+    // Two entries whose metadata both name ../out/x
+    const entry = strToU8(buildCcjs('x();', { scriptName: 'x', folderPath: '../out' }));
+    const exportZip = () => zipSync({ 'a/x.ccjs': entry, 'b/x.ccjs': entry });
+    const listing = { 'utils/y': { scriptId: 'r3', version: 1, body: 'y();' } };
+
+    const pulled = await pull(proj, TICKET, BRANCH, { fetch: fakeBuilder(listing, { exportZip }).fetch, now: NOW });
+    expect(pulled.skipped.filter((s) => s.path === '../out/x')).toHaveLength(1);
+
+    const synced = await sync(proj, TICKET, BRANCH, { fetch: fakeBuilder(listing, { exportZip }).fetch, now: NOW });
+    expect(synced.rejected).toEqual(['../out/x']);
     await expect(fs.access(path.join(root, 'out'))).rejects.toThrow();
   });
 
