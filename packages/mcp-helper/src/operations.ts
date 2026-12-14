@@ -71,8 +71,9 @@ export interface PushResult {
 }
 
 /**
- * Dry-run: classify every script (in-sync / pull / push / conflict / new / delete) without
- * touching disk or brainCloud beyond the cheap version listing. Always safe.
+ * Dry-run: classify every script (in-sync / pull / push / conflict / new / delete / rejected)
+ * without touching disk or brainCloud beyond the cheap version listing. Always safe. A path that
+ * is not a safe local file path is `rejected`.
  */
 export async function syncStatus(
   rootDir: string,

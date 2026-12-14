@@ -8,8 +8,9 @@
  * resolved here.
  *
  * The rule is the same on every platform: a sync folder is often a git repo that is also checked out
- * on Windows. brainCloud has never allowed a colon or backslash in a script or folder name it
- * creates, and refuses them on import too.
+ * on Windows. brainCloud's script create and rename only allow letters, digits and underscores, and
+ * folder names only `[a-z0-9-_]`. Copy, move and import refuse a colon or backslash in a script name
+ * from brainCloud server BCLOUD-15933 on. No script on any brainCloud cluster has either.
  *
  * This is a containment rule only. It does not make every safe path a good Windows file name: a
  * segment with a trailing dot or space (`utils.`), or a reserved device name (`nul`, `com1`), stays

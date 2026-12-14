@@ -124,8 +124,9 @@ export function createServer(): McpServer {
       description:
         'Apply local → brainCloud for non-conflicting changes (push / push-new) via one bulk ' +
         'import (mode addAndUpdateOnly — never deletes). Conflicts and remote-only changes are left ' +
-        'untouched and reported in "skipped". Requires a "write" ticket from getSyncTicket (the ' +
-        'hosted MCP refuses a write ticket for a live-locked app).',
+        'untouched and reported in "skipped". A path that is not a safe local file path is reported ' +
+        'in "skipped" with action "rejected" and its base record is dropped. Requires a "write" ' +
+        'ticket from getSyncTicket (the hosted MCP refuses a write ticket for a live-locked app).',
       inputSchema: {
         rootDir: rootDirField,
         ticket: ticketSchema,
