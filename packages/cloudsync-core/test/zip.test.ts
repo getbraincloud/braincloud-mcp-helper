@@ -119,7 +119,9 @@ describe('expandExportZip — unsafe paths', () => {
     ['folderPath of ./', { folderPath: './x', scriptName: 'y' }],
     ['scriptName of ..', { folderPath: 'a', scriptName: '..' }],
     ['scriptName with ../', { scriptName: '../y' }],
+    // a folder's backslashes become "/" first, so this one is refused for its ".." segment
     ['Windows-style ..\\ folder', { folderPath: '..\\x', scriptName: 'y' }],
+    ['scriptName with a backslash', { folderPath: 'a', scriptName: 'x\\y' }],
     ['drive letter', { folderPath: 'C:/x', scriptName: 'y' }],
   ])('skips a %s from the metadata block', (_label, meta) => {
     const zip = zipSync({ 'y.ccjs': strToU8(block(meta)), 'good.ccjs': strToU8('main();') });

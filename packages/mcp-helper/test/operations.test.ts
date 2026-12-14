@@ -511,6 +511,22 @@ describe('paths from brainCloud that would leave the sync folder', () => {
     await expect(fs.access(path.join(root, 'out'))).rejects.toThrow();
   });
 
+  it('sync reports a script deleted locally, changed remotely and missing from the export, not as a conflict', async () => {
+    let redirect = false;
+    const b = fakeBuilder(SAFE_LISTING, { exportPathOf: (p) => (redirect ? exportPathOf(p) : p) });
+    await pull(proj, TICKET, BRANCH, { fetch: b.fetch, now: NOW });
+    await deleteScript(proj, 'utils/x');
+    b.editRemote('utils/x', 'remote();');
+    redirect = true;
+
+    const result = await sync(proj, TICKET, BRANCH, { fetch: b.fetch, now: NOW, allowDeletes: true });
+    expect(result.conflicted).toEqual([]);
+    expect(result.missingFromExport).toEqual(['utils/x']);
+    expect(result.deletedRemote).toEqual([]);
+    expect(await readScriptTree(proj)).toEqual([]);
+    expect((await readLocalState(proj))[BRANCH]?.scripts['utils/x']).toBeDefined();   // kept, not settled
+  });
+
   it('sync reports a script new on both sides and missing from the export, not as a conflict', async () => {
     // No earlier sync, so no base record: the script was created locally and in brainCloud.
     const { fetch } = fakeBuilder(SAFE_LISTING, { exportPathOf });

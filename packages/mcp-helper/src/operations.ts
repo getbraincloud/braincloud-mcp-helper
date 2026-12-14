@@ -328,8 +328,8 @@ export async function sync(
         const baseRec = baseScripts[path];
         // Listed remotely but absent from the export (or there under an unsafe path): there is no
         // remote body to merge, and no conflict the developer could resolve, so say so instead.
-        // With or without a base record: a script new on both sides is the same case.
-        if (localS && meta && !remoteS) {
+        // The same whatever the local side did: changed, deleted, or new on both sides.
+        if (meta && !remoteS) {
           result.missingFromExport.push(path);
           break;
         }
