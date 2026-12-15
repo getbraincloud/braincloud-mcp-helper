@@ -334,6 +334,21 @@ describe('sync', () => {
   const bodyOf = async (path: string) =>
     (await readScriptTree(root)).find((s) => s.path === path)?.body;
 
+  it('auto-merges when the base version from brainCloud ends with a newline', async () => {
+    // brainCloud keeps a script's final newline; a parsed local or exported body has it stripped.
+    const b = fakeBuilder({ svc: { scriptId: 's1', version: 1, body: 'a\nb\nc\n' } });
+    await pull(root, TICKET, BRANCH, { fetch: b.fetch, now: NOW });
+    b.editRemote('svc', 'A\nb\nc\n');                       // remote changes line 1
+    await writeScript(root, { path: 'svc', body: 'a\nb\nc\nd' }); // local appends a line
+
+    const r = await sync(root, TICKET, BRANCH, { fetch: b.fetch, now: NOW });
+
+    expect(r.conflicted).toEqual([]);
+    expect(r.merged).toEqual(['svc']);
+    expect(await bodyOf('svc')).toBe('A\nb\nc\nd');
+    expect(b.remote.svc!.body).toBe('A\nb\nc\nd');
+  });
+
   it('auto-merges non-overlapping changes on both sides', async () => {
     const b = fakeBuilder({ svc: { scriptId: 's1', version: 1, body: 'a\nb\nc' } });
     await pull(root, TICKET, BRANCH, { fetch: b.fetch, now: NOW });

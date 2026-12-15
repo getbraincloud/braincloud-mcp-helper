@@ -22,8 +22,12 @@ export interface Merge3Result {
  *
  * Non-overlapping edits on each side merge cleanly. Identical edits on both sides collapse to one
  * (no false conflict). Only genuinely overlapping hunks become conflicts, marked git-style for the
- * developer to resolve. Comparison is line-based and CRLF-normalised so cosmetic EOL differences
- * don't manufacture conflicts.
+ * developer to resolve. Comparison is line-based, CRLF-normalised, and ignores trailing blank lines
+ * and whitespace at the end of each body, so cosmetic differences don't manufacture conflicts. That
+ * matters because the three bodies come from different places: a parsed .ccjs body has its trailing
+ * blank lines stripped, while a version fetched from brainCloud's history keeps its final newline,
+ * which diff3 would otherwise read as both sides deleting the last line. The merged text has no
+ * trailing blank lines, as a parsed body hasn't.
  */
 export function merge3(
   local: string,
@@ -39,5 +43,5 @@ export function merge3(
 }
 
 function toLines(text: string): string[] {
-  return text.replace(/\r\n/g, '\n').split('\n');
+  return text.replace(/\r\n/g, '\n').replace(/\s+$/, '').split('\n');
 }
