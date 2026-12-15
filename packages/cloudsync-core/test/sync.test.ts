@@ -60,8 +60,8 @@ describe('classifyScript — with base, deletions', () => {
   it('local deleted, remote changed → conflict', () => {
     expect(action({ path: 'a', base, remote: { version: 6 } })).toBe('conflict');
   });
-  it('both deleted → in-sync (clear stale base)', () => {
-    expect(action({ path: 'a', base })).toBe('in-sync');
+  it('both deleted → clear-base', () => {
+    expect(action({ path: 'a', base })).toBe('clear-base');
   });
 });
 

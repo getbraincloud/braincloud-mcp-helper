@@ -92,8 +92,8 @@ interface SyncPlan {
   localTree: Map<string, LocalScript>;
   /** Paths more than one local file maps to: `rejected`, but their base records are kept. */
   ambiguous: Set<string>;
-  /** Base records for scripts deleted on both sides, to be cleared. */
-  deletedOnBothSides: string[];
+  /** brainCloud's scripts as the plan listed them, by logical path. */
+  remoteMeta: Map<string, RemoteScript>;
 }
 
 async function planSync(
@@ -123,7 +123,8 @@ async function planSync(
   // Base records need no folder lowercasing: one is only ever written for a path brainCloud listed,
   // and brainCloud's folder names are lowercase (see byPathRemote).
   const base = (await readLocalState(rootDir))[branch]?.scripts ?? {};
-  const remote = remoteVersionMap(await listRemoteScripts(ticket, options));
+  const remoteScripts = await listRemoteScripts(ticket, options);
+  const remote = remoteVersionMap(remoteScripts);
   const statuses = classifyScripts({ local, base, remote }).map((status) => {
     const files = ambiguous.get(status.path);
     return files ? { path: status.path, action: 'rejected' as const, reason: ambiguousReason(files) } : status;
@@ -135,10 +136,12 @@ async function planSync(
     }
   }
   statuses.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
-  const deletedOnBothSides = Object.keys(base).filter(
-    (path) => !localTree.has(path) && !tree.ambiguous.has(path) && !remote[path]
-  );
-  return { statuses, localTree, ambiguous: new Set(ambiguous.keys()), deletedOnBothSides };
+  return {
+    statuses,
+    localTree,
+    ambiguous: new Set(ambiguous.keys()),
+    remoteMeta: byPathRemote(remoteScripts),
+  };
 }
 
 function ambiguousReason(files: string[]): string {
@@ -177,7 +180,7 @@ export async function pull(
   if (toPull.size > 0) {
     const exported = readExportZip(await exportScriptsZip(ticket, options));
     const remoteContent = byNormalizedPath(exported.scripts);
-    const remoteMeta = byPathRemote(await listRemoteScripts(ticket, options));
+    const remoteMeta = syncPlan.remoteMeta;
     exportRejected.push(...exportRejectedStatuses(exported.rejected, plan));
     for (const path of toPull) {
       const script = remoteContent.get(path);
@@ -188,7 +191,7 @@ export async function pull(
         missingFromExport.push(path);
         continue;
       }
-      await writeScript(rootDir, script, syncPlan.localTree.get(path)?.file);
+      await writeScript(rootDir, script, syncPlan.localTree.get(path)?.file ?? null);
       upsertBranchScript(local, branch, path, {
         scriptId: remoteMeta.get(path)?.scriptId,
         version: remoteMeta.get(path)?.version ?? versionFromMeta(script),
@@ -313,9 +316,8 @@ export async function sync(
   const syncPlan = await planSync(rootDir, ticket, branch, options);
   const plan = syncPlan.statuses;
   await recordBranchMapping(rootDir, branch, ticket);
-  const remoteMeta = byPathRemote(await listRemoteScripts(ticket, options));
+  const remoteMeta = syncPlan.remoteMeta;
   const localTree = syncPlan.localTree;
-  const deletedOnBothSides = new Set(syncPlan.deletedOnBothSides);
   const local = await readLocalState(rootDir);
   const baseScripts = local[branch]?.scripts ?? {};
 
@@ -340,12 +342,12 @@ export async function sync(
     const path = status.path;
     switch (status.action) {
       case 'in-sync':
-        if (deletedOnBothSides.has(path)) {
-          // gone from both sides: nothing left to sync, so the base record goes too
-          removeBranchScript(local, branch, path);
-        } else {
-          result.inSync.push(path);
-        }
+        result.inSync.push(path);
+        break;
+
+      case 'clear-base':
+        // gone from both sides: nothing left to sync, so the base record goes too
+        removeBranchScript(local, branch, path);
         break;
 
       case 'rejected':
@@ -361,7 +363,7 @@ export async function sync(
       case 'pull-new': {
         const rs = remoteBodies.get(path);
         if (rs) {
-          await writeScript(rootDir, rs, localTree.get(path)?.file);
+          await writeScript(rootDir, rs, localTree.get(path)?.file ?? null);
           result.pulled.push(path);
           settled.add(path);
         } else {
@@ -499,25 +501,24 @@ const NOT_IN_EXPORT_REASON =
   'listed by brainCloud as changed, but not in its export under this path, so it was not written';
 
 /**
- * Drop the base records nothing will sync again: an unsafe (rejected) path's, which an earlier helper
- * may have left, and a script's deleted on both sides. An ambiguous path keeps its record.
+ * Drop the base records nothing will sync again: a script's deleted on both sides (`clear-base`), and
+ * an unsafe (rejected) path's, which an earlier helper may have left. An ambiguous path keeps its
+ * record.
  */
 function dropStaleBaseRecords(local: BcSyncLocal, branch: string, plan: SyncPlan): void {
   for (const p of plan.statuses) {
-    if (p.action === 'rejected' && !plan.ambiguous.has(p.path)) {
+    if (isStaleBaseRecord(p, plan)) {
       removeBranchScript(local, branch, p.path);
     }
-  }
-  for (const path of plan.deletedOnBothSides) {
-    removeBranchScript(local, branch, path);
   }
 }
 
 function hasStaleBaseRecords(plan: SyncPlan): boolean {
-  return (
-    plan.deletedOnBothSides.length > 0 ||
-    plan.statuses.some((p) => p.action === 'rejected' && !plan.ambiguous.has(p.path))
-  );
+  return plan.statuses.some((p) => isStaleBaseRecord(p, plan));
+}
+
+function isStaleBaseRecord(p: ScriptStatus, plan: SyncPlan): boolean {
+  return p.action === 'clear-base' || (p.action === 'rejected' && !plan.ambiguous.has(p.path));
 }
 
 /**

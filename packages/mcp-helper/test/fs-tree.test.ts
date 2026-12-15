@@ -132,6 +132,53 @@ describe('containment — paths from brainCloud never leave the sync folder', ()
 });
 
 describe('the file a script was read from', () => {
+  it('writeScript with no file given writes into the file that already holds the script', async () => {
+    const js = await put('Utils/foo.js', 'old();');
+    expect(await writeScript(root, { path: 'utils/foo', body: 'new();' })).toBe(js);
+    const tree = await readLocalTree(root);
+    expect(tree.scripts.map((s) => [s.file, s.body])).toEqual([[js, 'new();']]);
+  });
+
+  it('deleteScript with no file given deletes the file that holds the script, under any folder case', async () => {
+    await put('Utils/foo.js', 'foo();');
+    await deleteScript(root, 'utils/foo');
+    expect(await readScriptTree(root)).toEqual([]);
+    await deleteScript(root, 'utils/absent'); // nothing holds it: nothing to do
+  });
+
+  it('writeScript and deleteScript with no file given refuse a script two files hold', async () => {
+    await put('foo.js', 'a();');
+    await put('foo.ccjs', 'b();');
+    await expect(writeScript(root, { path: 'foo', body: 'c();' })).rejects.toThrow(/2 local files hold it \(foo\.ccjs, foo\.js\)/);
+    await expect(deleteScript(root, 'foo')).rejects.toThrow(/2 local files hold it/);
+    expect((await readScriptTree(root)).map((s) => s.body)).toEqual(['b();', 'a();']);
+  });
+
+  it('writeScriptTree writes into existing files, and writes nothing if any script is held by two', async () => {
+    const js = await put('foo.js', 'old();');
+    await writeScriptTree(root, [{ path: 'foo', body: 'new();' }, { path: 'bar', body: 'bar();' }]);
+    expect((await readLocalTree(root)).scripts.map((s) => [s.path, path.basename(s.file), s.body])).toEqual([
+      ['bar', 'bar.ccjs', 'bar();'],
+      ['foo', 'foo.js', 'new();'],
+    ]);
+    expect(js).toBe(path.join(root, 'foo.js'));
+
+    await put('bar.js', 'dup();');
+    await expect(
+      writeScriptTree(root, [{ path: 'foo', body: 'newer();' }, { path: 'bar', body: 'x();' }])
+    ).rejects.toThrow(/2 local files hold it/);
+    expect((await readLocalTree(root)).scripts.map((s) => s.body)).toEqual(['new();']);
+  });
+
+  it('readScriptTree returns both files when two hold one script', async () => {
+    const js = await put('foo.js', 'a();');
+    const cc = await put('foo.ccjs', 'b();');
+    expect((await readScriptTree(root)).map((s) => [s.path, s.file])).toEqual([
+      ['foo', cc],
+      ['foo', js],
+    ]);
+  });
+
   async function put(rel: string, body: string): Promise<string> {
     const full = path.join(root, ...rel.split('/'));
     await fs.mkdir(path.dirname(full), { recursive: true });

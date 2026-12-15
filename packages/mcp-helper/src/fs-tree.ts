@@ -47,8 +47,7 @@ export interface LocalTree {
  * name keeps its case). See {@link LocalTree} for paths more than one file maps to.
  */
 export async function readLocalTree(rootDir: string): Promise<LocalTree> {
-  const found: LocalScript[] = [];
-  await walk(rootDir, rootDir, found);
+  const found = await readAllScriptFiles(rootDir);
   const byLogicalPath = new Map<string, LocalScript[]>();
   for (const script of found) {
     byLogicalPath.set(script.path, [...(byLogicalPath.get(script.path) ?? []), script]);
@@ -66,21 +65,37 @@ export async function readLocalTree(rootDir: string): Promise<LocalTree> {
   return { scripts, ambiguous };
 }
 
-/** Every script under `rootDir`, sorted by path, as {@link readLocalTree} reads them (ambiguous paths left out). */
+/**
+ * Every script file under `rootDir`, sorted by path. A logical path two files map to appears once
+ * for each, so a caller can see the duplicate; {@link readLocalTree} reports those separately.
+ */
 export async function readScriptTree(rootDir: string): Promise<LocalScript[]> {
-  return (await readLocalTree(rootDir)).scripts;
+  return readAllScriptFiles(rootDir);
+}
+
+async function readAllScriptFiles(rootDir: string): Promise<LocalScript[]> {
+  const found: LocalScript[] = [];
+  await walk(rootDir, rootDir, found);
+  return found.sort((a, b) => a.path.localeCompare(b.path) || a.file.localeCompare(b.file));
 }
 
 /**
  * Write one script to `rootDir`, creating folders as needed. Returns the absolute file path.
  *
- * Pass `existingFile`, the file {@link readLocalTree} read this script from, to write that file,
- * whatever its extension and folder case. Otherwise the script is written as `<path>.ccjs`, in any
- * existing folder whose name differs only in case.
+ * The script goes into the file that already holds it, whatever its extension and folder case, or,
+ * if there is none, into a new `<path>.ccjs`, inside any existing folder whose name differs only in
+ * case. `existingFile` says which: the file {@link readLocalTree} read the script from, or `null`
+ * when the caller knows there is none. Left out, the folder is read to find it; that throws if two
+ * files hold the script.
  */
-export async function writeScript(rootDir: string, script: ZipScript, existingFile?: string): Promise<string> {
-  const fullPath = existingFile
-    ? existingScriptFile(rootDir, script.path, existingFile)
+export async function writeScript(
+  rootDir: string,
+  script: ZipScript,
+  existingFile?: string | null
+): Promise<string> {
+  const file = existingFile === undefined ? await findScriptFile(rootDir, script.path) : existingFile;
+  const fullPath = file
+    ? existingScriptFile(rootDir, script.path, file)
     : await newScriptFile(rootDir, script.path); // both throw for an unsafe path
   const { folderPath, scriptName } = splitPath(script.path);
   const metadata: ScriptMetadata = { ...script.metadata, scriptName };
@@ -95,24 +110,54 @@ export async function writeScript(rootDir: string, script: ZipScript, existingFi
   return fullPath;
 }
 
-/** Write many scripts. */
+/**
+ * Write many scripts, each as {@link writeScript} does, reading the folder once. Throws before
+ * writing anything if two local files hold any of them.
+ */
 export async function writeScriptTree(rootDir: string, scripts: ZipScript[]): Promise<void> {
+  const tree = await readLocalTree(rootDir);
+  const files = new Map(tree.scripts.map((s) => [s.path, s.file]));
   for (const script of scripts) {
-    await writeScript(rootDir, script);
+    assertNotAmbiguous(tree, normalizeLogicalPath(script.path));
+  }
+  for (const script of scripts) {
+    await writeScript(rootDir, script, files.get(normalizeLogicalPath(script.path)) ?? null);
   }
 }
 
 /**
- * Delete a script file by logical path and prune any folders left empty (up to the root). Pass
- * `existingFile`, the file {@link readLocalTree} read the script from, to delete that file;
- * otherwise `<path>.ccjs` is deleted.
+ * Delete the file that holds a script, whatever its extension and folder case, and prune any folders
+ * left empty (up to the root). Pass `existingFile`, the file {@link readLocalTree} read the script
+ * from; left out, the folder is read to find it (nothing is deleted if no file holds the script,
+ * and it throws if two do).
  */
 export async function deleteScript(rootDir: string, scriptPath: string, existingFile?: string): Promise<void> {
-  const fullPath = existingFile
-    ? existingScriptFile(rootDir, scriptPath, existingFile)
-    : scriptFilePath(rootDir, scriptPath);
+  scriptFilePath(rootDir, scriptPath); // throws for an unsafe path, whether or not a file holds it
+  const file = existingFile ?? (await findScriptFile(rootDir, scriptPath));
+  if (!file) {
+    return;
+  }
+  const fullPath = existingScriptFile(rootDir, scriptPath, file);
   await fs.rm(fullPath, { force: true });
   await pruneEmptyDirs(path.dirname(fullPath), rootDir);
+}
+
+/** The file that holds a script, or null if none does; throws if two do. */
+async function findScriptFile(rootDir: string, scriptPath: string): Promise<string | null> {
+  const logicalPath = normalizeLogicalPath(scriptPath);
+  const tree = await readLocalTree(rootDir);
+  assertNotAmbiguous(tree, logicalPath);
+  return tree.scripts.find((s) => s.path === logicalPath)?.file ?? null;
+}
+
+function assertNotAmbiguous(tree: LocalTree, logicalPath: string): void {
+  const files = tree.ambiguous.get(logicalPath);
+  if (files) {
+    throw new Error(
+      `Refusing script "${logicalPath}": ${files.length} local files hold it (${files.join(', ')}); ` +
+        'keep one and remove the others'
+    );
+  }
 }
 
 /**

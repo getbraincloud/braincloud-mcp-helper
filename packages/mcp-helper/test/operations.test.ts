@@ -756,6 +756,32 @@ describe('review follow-ups', () => {
   });
 });
 
+describe('brainCloud script listings', () => {
+  const counting = (builder: ReturnType<typeof fakeBuilder>) => {
+    const calls = { listings: 0 };
+    const fetch: FetchLike = (url, init) => {
+      if (url.includes('/script?versionOnly')) calls.listings++;
+      return builder.fetch(url, init);
+    };
+    return { fetch, calls };
+  };
+
+  it('pull lists brainCloud\'s scripts once', async () => {
+    const { fetch, calls } = counting(fakeBuilder({ a: { scriptId: 'a', version: 1, body: 'a();' } }));
+    expect((await pull(root, TICKET, BRANCH, { fetch, now: NOW })).pulled).toEqual(['a']);
+    expect(calls.listings).toBe(1);
+  });
+
+  it('sync lists them once to plan and once to settle the base records', async () => {
+    const builder = fakeBuilder({ a: { scriptId: 'a', version: 1, body: 'a();' } });
+    await pull(root, TICKET, BRANCH, { fetch: builder.fetch, now: NOW });
+    builder.editRemote('a', 'a2();');
+    const { fetch, calls } = counting(builder);
+    expect((await sync(root, TICKET, BRANCH, { fetch, now: NOW })).pulled).toEqual(['a']);
+    expect(calls.listings).toBe(2);
+  });
+});
+
 describe('a script deleted on both sides', () => {
   async function deletedOnBothSides() {
     const builder = fakeBuilder({ gone: { scriptId: 'g', version: 1, body: 'x();' }, kept: { scriptId: 'k', version: 1, body: 'k();' } });
@@ -771,6 +797,14 @@ describe('a script deleted on both sides', () => {
     expect(first.inSync).toEqual(['kept']);
     expect((await readLocalState(root))[BRANCH]!.scripts.gone).toBeUndefined();
     expect((await syncStatus(root, TICKET, BRANCH, { fetch: builder.fetch })).map((p) => p.path)).toEqual(['kept']);
+  });
+
+  it('status reports it as clear-base', async () => {
+    const builder = await deletedOnBothSides();
+    expect(await syncStatus(root, TICKET, BRANCH, { fetch: builder.fetch })).toEqual([
+      { path: 'gone', action: 'clear-base', reason: expect.any(String) },
+      { path: 'kept', action: 'in-sync', reason: expect.any(String) },
+    ]);
   });
 
   it('pull clears its base record', async () => {
