@@ -112,12 +112,13 @@ export async function writeScript(
 
 /**
  * Write many scripts, each as {@link writeScript} does, reading the folder once. Throws before
- * writing anything if two local files hold any of them.
+ * writing anything if any of them has an unsafe path or is held by two local files.
  */
 export async function writeScriptTree(rootDir: string, scripts: ZipScript[]): Promise<void> {
   const tree = await readLocalTree(rootDir);
   const files = new Map(tree.scripts.map((s) => [s.path, s.file]));
   for (const script of scripts) {
+    scriptFilePath(rootDir, script.path); // throws for an unsafe path
     assertNotAmbiguous(tree, normalizeLogicalPath(script.path));
   }
   for (const script of scripts) {

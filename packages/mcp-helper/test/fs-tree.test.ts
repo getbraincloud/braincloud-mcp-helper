@@ -170,6 +170,14 @@ describe('the file a script was read from', () => {
     expect((await readLocalTree(root)).scripts.map((s) => s.body)).toEqual(['new();']);
   });
 
+  it('writeScriptTree writes nothing if any script has an unsafe path', async () => {
+    await expect(
+      writeScriptTree(root, [{ path: 'first', body: 'a();' }, { path: '../escape', body: 'b();' }])
+    ).rejects.toThrow(/Refusing script path "\.\.\/escape"/);
+    expect(await readScriptTree(root)).toEqual([]);
+    await expect(fs.access(path.join(root, '..', 'escape.ccjs'))).rejects.toThrow();
+  });
+
   it('readScriptTree returns both files when two hold one script', async () => {
     const js = await put('foo.js', 'a();');
     const cc = await put('foo.ccjs', 'b();');
