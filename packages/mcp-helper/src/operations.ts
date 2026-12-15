@@ -11,7 +11,7 @@ import {
   type ScriptStatus,
   type ZipScript,
 } from '@braincloud/cloudsync-core';
-import { readScriptTree, writeScript, deleteScript } from './fs-tree.js';
+import { readLocalTree, writeScript, deleteScript, type LocalScript } from './fs-tree.js';
 import {
   appIdFromBaseUrl,
   deleteRemoteScript,
@@ -81,12 +81,58 @@ export async function syncStatus(
   branch: string,
   options: SyncOptions = {}
 ): Promise<ScriptStatus[]> {
+  return (await planSync(rootDir, ticket, branch, options)).statuses;
+}
+
+/** What syncStatus classifies, plus the local files and base records the operations act on. */
+interface SyncPlan {
+  statuses: ScriptStatus[];
+  /** The local scripts, by logical path, each with the file it was read from. */
+  localTree: Map<string, LocalScript>;
+  /** Paths more than one local file maps to: `rejected`, but their base records are kept. */
+  ambiguous: Set<string>;
+  /** Base records for scripts deleted on both sides, to be cleared. */
+  deletedOnBothSides: string[];
+}
+
+async function planSync(
+  rootDir: string,
+  ticket: SyncTicket,
+  branch: string,
+  options: SyncOptions
+): Promise<SyncPlan> {
   await maybeMigrateNoGit(rootDir, branch, options);
   await assertAppGuard(rootDir, branch, ticket, options);
-  const local = await localHashes(rootDir);
+  const tree = await readLocalTree(rootDir);
+  const localTree = byPath(tree.scripts);
+  const local: Record<string, { hash: string }> = {};
+  for (const script of tree.scripts) {
+    local[script.path] = { hash: computeSyncHash({ body: script.body, metadata: script.metadata ?? {} }) };
+  }
   const base = (await readLocalState(rootDir))[branch]?.scripts ?? {};
   const remote = remoteVersionMap(await listRemoteScripts(ticket, options));
-  return classifyScripts({ local, base, remote });
+  const statuses = classifyScripts({ local, base, remote }).map((status) => {
+    const files = tree.ambiguous.get(status.path);
+    return files ? { path: status.path, action: 'rejected' as const, reason: ambiguousReason(files) } : status;
+  });
+  for (const [path, files] of tree.ambiguous) {
+    // an ambiguous path with no base or remote record is not in classifyScripts' union
+    if (!statuses.some((s) => s.path === path)) {
+      statuses.push({ path, action: 'rejected', reason: ambiguousReason(files) });
+    }
+  }
+  statuses.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  const deletedOnBothSides = Object.keys(base).filter(
+    (path) => !localTree.has(path) && !tree.ambiguous.has(path) && !remote[path]
+  );
+  return { statuses, localTree, ambiguous: new Set(tree.ambiguous.keys()), deletedOnBothSides };
+}
+
+function ambiguousReason(files: string[]): string {
+  return (
+    `${files.length} local files hold this script (${files.join(', ')}), so which one to sync can't be told; ` +
+    'keep one and remove the others'
+  );
 }
 
 /**
@@ -99,7 +145,8 @@ export async function pull(
   branch: string,
   options: SyncOptions = {}
 ): Promise<PullResult> {
-  const plan = await syncStatus(rootDir, ticket, branch, options);
+  const syncPlan = await planSync(rootDir, ticket, branch, options);
+  const plan = syncPlan.statuses;
   await recordBranchMapping(rootDir, branch, ticket);
   const toPull = new Set(plan.filter((p) => p.action === 'pull' || p.action === 'pull-new').map((p) => p.path));
   const toDelete = new Set(
@@ -128,7 +175,7 @@ export async function pull(
         missingFromExport.push(path);
         continue;
       }
-      await writeScript(rootDir, script);
+      await writeScript(rootDir, script, syncPlan.localTree.get(path)?.file);
       upsertBranchScript(local, branch, path, {
         scriptId: remoteMeta.get(path)?.scriptId,
         version: remoteMeta.get(path)?.version ?? versionFromMeta(script),
@@ -139,12 +186,12 @@ export async function pull(
   }
 
   for (const path of toDelete) {
-    await deleteScript(rootDir, path);
+    await deleteScript(rootDir, path, syncPlan.localTree.get(path)?.file);
     removeBranchScript(local, branch, path);
     deleted.push(path);
   }
 
-  dropRejectedBaseRecords(local, branch, plan);
+  dropStaleBaseRecords(local, branch, syncPlan);
 
   touch(local, branch, options);
   await writeLocalState(rootDir, local);
@@ -165,20 +212,21 @@ export async function push(
   branch: string,
   options: SyncOptions = {}
 ): Promise<PushResult> {
-  const plan = await syncStatus(rootDir, ticket, branch, options);
+  const syncPlan = await planSync(rootDir, ticket, branch, options);
+  const plan = syncPlan.statuses;
   await recordBranchMapping(rootDir, branch, ticket);
   const toPush = plan.filter((p) => p.action === 'push' || p.action === 'push-new').map((p) => p.path);
   if (toPush.length === 0) {
-    if (plan.some((p) => p.action === 'rejected')) {
+    if (hasStaleBaseRecords(syncPlan)) {
       const local = await readLocalState(rootDir);
-      dropRejectedBaseRecords(local, branch, plan);
+      dropStaleBaseRecords(local, branch, syncPlan);
       await writeLocalState(rootDir, local);
     }
     return { pushed: [], importSummary: null, skipped: plan };
   }
 
-  const tree = byPath(await readScriptTree(rootDir));
-  const zipScripts = toPush.map((path) => tree.get(path)).filter((s): s is ZipScript => Boolean(s));
+  const tree = syncPlan.localTree;
+  const zipScripts = toPush.map((path) => tree.get(path)).filter((s): s is LocalScript => Boolean(s));
   const importSummary = await importScriptsZip(ticket, buildImportZip(zipScripts), 'addAndUpdateOnly', options);
 
   // Versions change after import — re-list to capture the new base.
@@ -198,7 +246,7 @@ export async function push(
     });
     pushed.push(path);
   }
-  dropRejectedBaseRecords(local, branch, plan);
+  dropStaleBaseRecords(local, branch, syncPlan);
 
   touch(local, branch, options);
   await writeLocalState(rootDir, local);
@@ -249,10 +297,12 @@ export async function sync(
   branch: string,
   options: SyncOptions = {}
 ): Promise<SyncResult> {
-  const plan = await syncStatus(rootDir, ticket, branch, options);
+  const syncPlan = await planSync(rootDir, ticket, branch, options);
+  const plan = syncPlan.statuses;
   await recordBranchMapping(rootDir, branch, ticket);
   const remoteMeta = byPathRemote(await listRemoteScripts(ticket, options));
-  const localTree = byPath(await readScriptTree(rootDir));
+  const localTree = syncPlan.localTree;
+  const deletedOnBothSides = new Set(syncPlan.deletedOnBothSides);
   const local = await readLocalState(rootDir);
   const baseScripts = local[branch]?.scripts ?? {};
 
@@ -277,12 +327,20 @@ export async function sync(
     const path = status.path;
     switch (status.action) {
       case 'in-sync':
-        result.inSync.push(path);
+        if (deletedOnBothSides.has(path)) {
+          // gone from both sides: nothing left to sync, so the base record goes too
+          removeBranchScript(local, branch, path);
+        } else {
+          result.inSync.push(path);
+        }
         break;
 
       case 'rejected':
-        // Never synced, so drop any base record an earlier helper left for it.
-        removeBranchScript(local, branch, path);
+        // An unsafe path is never synced, so drop any base record an earlier helper left for it. An
+        // ambiguous one keeps its record, so it syncs as before once the extra files are removed.
+        if (!syncPlan.ambiguous.has(path)) {
+          removeBranchScript(local, branch, path);
+        }
         result.rejected.push(path);
         break;
 
@@ -290,7 +348,7 @@ export async function sync(
       case 'pull-new': {
         const rs = remoteBodies.get(path);
         if (rs) {
-          await writeScript(rootDir, rs);
+          await writeScript(rootDir, rs, localTree.get(path)?.file);
           result.pulled.push(path);
           settled.add(path);
         } else {
@@ -306,7 +364,7 @@ export async function sync(
 
       case 'delete-local':
         if (options.allowDeletes) {
-          await deleteScript(rootDir, path);
+          await deleteScript(rootDir, path, localTree.get(path)?.file);
           removeBranchScript(local, branch, path);
           result.deletedLocal.push(path);
         }
@@ -355,11 +413,11 @@ export async function sync(
         });
         if (m.conflict) {
           // Write the conflict-marked file; do not push or settle — the developer resolves it.
-          await writeScript(rootDir, { path, body: m.merged, metadata: localS.metadata });
+          await writeScript(rootDir, { path, body: m.merged, metadata: localS.metadata }, localS.file);
           result.conflicted.push(path);
         } else {
           // Clean auto-merge: write locally and push version-locked to the remote we merged against.
-          await writeScript(rootDir, { path, body: m.merged, metadata: localS.metadata });
+          await writeScript(rootDir, { path, body: m.merged, metadata: localS.metadata }, localS.file);
           await updateRemoteScript(ticket, {
             scriptId: meta.scriptId, version: meta.version, scriptName: meta.scriptName, content: m.merged,
           }, options);
@@ -380,7 +438,7 @@ export async function sync(
 
   // One bulk import for all plain pushes (addAndUpdateOnly never deletes).
   if (pushPaths.length > 0) {
-    const zipScripts = pushPaths.map((p) => localTree.get(p)).filter((s): s is ZipScript => Boolean(s));
+    const zipScripts = pushPaths.map((p) => localTree.get(p)).filter((s): s is LocalScript => Boolean(s));
     result.importSummary = await importScriptsZip(ticket, buildImportZip(zipScripts), 'addAndUpdateOnly', options);
     result.pushed = pushPaths;
     pushPaths.forEach((p) => settled.add(p));
@@ -389,7 +447,7 @@ export async function sync(
   // Settle base for everything now in sync, from a fresh remote listing + on-disk content.
   if (settled.size > 0) {
     const freshRemote = byPathRemote(await listRemoteScripts(ticket, options));
-    const freshTree = byPath(await readScriptTree(rootDir));
+    const freshTree = byPath((await readLocalTree(rootDir)).scripts);
     for (const path of settled) {
       const meta = freshRemote.get(path);
       const localS = freshTree.get(path);
@@ -416,14 +474,6 @@ function normalizeBody(body: string): string {
   return body.replace(/\r\n/g, '\n').replace(/\s+$/, '');
 }
 
-async function localHashes(rootDir: string): Promise<Record<string, { hash: string }>> {
-  const out: Record<string, { hash: string }> = {};
-  for (const script of await readScriptTree(rootDir)) {
-    out[script.path] = { hash: computeSyncHash({ body: script.body, metadata: script.metadata ?? {} }) };
-  }
-  return out;
-}
-
 function remoteVersionMap(scripts: RemoteScript[]): Record<string, { version: number }> {
   const out: Record<string, { version: number }> = {};
   for (const script of scripts) {
@@ -435,13 +485,26 @@ function remoteVersionMap(scripts: RemoteScript[]): Record<string, { version: nu
 const NOT_IN_EXPORT_REASON =
   'listed by brainCloud as changed, but not in its export under this path, so it was not written';
 
-/** A rejected path is never synced, so drop any base record an earlier helper left for it. */
-function dropRejectedBaseRecords(local: BcSyncLocal, branch: string, plan: ScriptStatus[]): void {
-  for (const p of plan) {
-    if (p.action === 'rejected') {
+/**
+ * Drop the base records nothing will sync again: an unsafe (rejected) path's, which an earlier helper
+ * may have left, and a script's deleted on both sides. An ambiguous path keeps its record.
+ */
+function dropStaleBaseRecords(local: BcSyncLocal, branch: string, plan: SyncPlan): void {
+  for (const p of plan.statuses) {
+    if (p.action === 'rejected' && !plan.ambiguous.has(p.path)) {
       removeBranchScript(local, branch, p.path);
     }
   }
+  for (const path of plan.deletedOnBothSides) {
+    removeBranchScript(local, branch, path);
+  }
+}
+
+function hasStaleBaseRecords(plan: SyncPlan): boolean {
+  return (
+    plan.deletedOnBothSides.length > 0 ||
+    plan.statuses.some((p) => p.action === 'rejected' && !plan.ambiguous.has(p.path))
+  );
 }
 
 /**
@@ -463,7 +526,7 @@ function exportRejectedStatuses(
     }));
 }
 
-function byPath(scripts: ZipScript[]): Map<string, ZipScript> {
+function byPath<T extends ZipScript>(scripts: T[]): Map<string, T> {
   return new Map(scripts.map((s) => [s.path, s]));
 }
 

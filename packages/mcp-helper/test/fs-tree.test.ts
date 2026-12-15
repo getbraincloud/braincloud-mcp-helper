@@ -3,7 +3,15 @@ import { promises as fs } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { parseCcjs, type ZipScript } from '@braincloud/cloudsync-core';
-import { readScriptTree, writeScript, writeScriptTree, deleteScript, scriptFilePath } from '../src/fs-tree';
+import { buildCcjs } from '@braincloud/cloudsync-core';
+import {
+  readLocalTree,
+  readScriptTree,
+  writeScript,
+  writeScriptTree,
+  deleteScript,
+  scriptFilePath,
+} from '../src/fs-tree';
 
 let root: string;
 
@@ -120,5 +128,86 @@ describe('containment — paths from brainCloud never leave the sync folder', ()
     expect(scriptFilePath(root, 'Utils/Game/saveProgress')).toBe(
       path.join(path.resolve(root), 'utils', 'game', 'saveProgress.ccjs')
     );
+  });
+});
+
+describe('the file a script was read from', () => {
+  async function put(rel: string, body: string): Promise<string> {
+    const full = path.join(root, ...rel.split('/'));
+    await fs.mkdir(path.dirname(full), { recursive: true });
+    const scriptName = path.basename(full).replace(/\.(cloudcode\.js|ccjs|js)$/, '');
+    await fs.writeFile(full, buildCcjs(body, { scriptName }), 'utf8');
+    return full;
+  }
+
+  it('reads .js and .cloudcode.js files and records each file', async () => {
+    const js = await put('utils/foo.js', 'foo();');
+    const cc = await put('bar.cloudcode.js', 'bar();');
+    const tree = await readLocalTree(root);
+    expect(tree.scripts.map((s) => [s.path, s.file])).toEqual([
+      ['bar', cc],
+      ['utils/foo', js],
+    ]);
+    expect(tree.ambiguous.size).toBe(0);
+  });
+
+  it('lowercases folder names in the logical path, and keeps the script name\'s case', async () => {
+    const file = await put('Utils/Game/saveProgress.ccjs', 'x();');
+    const [script] = await readScriptTree(root);
+    expect(script!.path).toBe('utils/game/saveProgress');
+    expect(script!.file).toBe(file);
+  });
+
+  it('writes back to the existing .js file, not a new .ccjs beside it', async () => {
+    const js = await put('utils/foo.js', 'old();');
+    const written = await writeScript(root, { path: 'utils/foo', body: 'new();' }, js);
+    expect(written).toBe(path.resolve(js));
+    await expect(fs.access(path.join(root, 'utils', 'foo.ccjs'))).rejects.toThrow();
+    const [script] = await readScriptTree(root);
+    expect(script!.body).toBe('new();');
+  });
+
+  it('deletes the existing .js file and prunes its folder', async () => {
+    const js = await put('utils/foo.js', 'foo();');
+    await deleteScript(root, 'utils/foo', js);
+    await expect(fs.access(js)).rejects.toThrow();
+    await expect(fs.access(path.join(root, 'utils'))).rejects.toThrow();
+  });
+
+  it('deletes a file under a folder whose name has capitals', async () => {
+    const file = await put('Utils/foo.ccjs', 'foo();');
+    const [script] = await readScriptTree(root);
+    await deleteScript(root, script!.path, script!.file);
+    await expect(fs.access(file)).rejects.toThrow();
+  });
+
+  it('writes a new script into an existing folder whose name differs only in case', async () => {
+    await put('Utils/foo.ccjs', 'foo();');
+    const written = await writeScript(root, { path: 'utils/bar', body: 'bar();' });
+    expect(path.relative(root, written).split(path.sep)).toEqual(['Utils', 'bar.ccjs']);
+  });
+
+  it('reports two files for one script as ambiguous and leaves both out of the scripts', async () => {
+    await put('utils/foo.js', 'a();');
+    await put('utils/foo.ccjs', 'b();');
+    await put('other.ccjs', 'c();');
+    const tree = await readLocalTree(root);
+    expect(tree.scripts.map((s) => s.path)).toEqual(['other']);
+    expect([...tree.ambiguous]).toEqual([['utils/foo', ['utils/foo.ccjs', 'utils/foo.js']]]);
+  });
+
+  it('refuses an existing file that does not hold the script', async () => {
+    const other = await put('utils/other.js', 'x();');
+    await expect(writeScript(root, { path: 'utils/foo', body: 'y();' }, other)).rejects.toThrow(/does not hold/);
+    await expect(deleteScript(root, 'utils/foo', other)).rejects.toThrow(/does not hold/);
+    expect(await fs.readFile(other, 'utf8')).toContain('x();');
+  });
+
+  it('refuses an existing file outside the root', async () => {
+    const proj = path.join(root, 'proj');
+    await fs.mkdir(proj);
+    const outside = await put('foo.js', 'keep();');
+    await expect(deleteScript(proj, 'foo', outside)).rejects.toThrow(/outside the sync folder/);
+    expect(await fs.readFile(outside, 'utf8')).toContain('keep();');
   });
 });

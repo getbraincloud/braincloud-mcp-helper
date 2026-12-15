@@ -14,23 +14,74 @@ import {
  * own `vscode.workspace.fs`. Both share the format logic via cloudsync-core.
  *
  * On-disk model: the directory tree mirrors the cloud folder tree; each script is a `.ccjs` file
- * whose logical path is its location relative to the sync root, minus the extension. The directory
+ * (`.js` and `.cloudcode.js` are read too) whose logical path is its location relative to the sync
+ * root, minus the extension, with folder names lowercased. A script read from a file is written
+ * back to, or deleted from, that same file, so a `.js` file is never left behind. The directory
  * is the source of truth for placement — a stale `folderPath` in a file's block is ignored on read
  * (and rewritten on the next write); this is why the change-detection hash excludes folderPath.
  */
 
 const SCRIPT_EXTENSIONS = ['.cloudcode.js', '.ccjs', '.js'];
 
-/** Recursively read every script file under `rootDir` into ZipScripts, sorted by path. */
-export async function readScriptTree(rootDir: string): Promise<ZipScript[]> {
-  const scripts: ZipScript[] = [];
-  await walk(rootDir, rootDir, scripts);
-  return scripts.sort((a, b) => a.path.localeCompare(b.path));
+/** A script read from the sync folder, with the file it was read from. */
+export interface LocalScript extends ZipScript {
+  /** Absolute path of the file this script was read from: `.ccjs`, `.js` or `.cloudcode.js`. */
+  file: string;
 }
 
-/** Write one script to `rootDir`, creating folders as needed. Returns the absolute file path. */
-export async function writeScript(rootDir: string, script: ZipScript): Promise<string> {
-  const fullPath = scriptFilePath(rootDir, script.path); // throws for an unsafe path
+/** The scripts in a sync folder, by logical path. */
+export interface LocalTree {
+  /** One script per logical path, sorted by path. Paths in `ambiguous` are left out. */
+  scripts: LocalScript[];
+  /**
+   * Logical paths that more than one local file maps to, with those files (relative to the root,
+   * sorted): `foo.js` next to `foo.ccjs`, say, or `Utils/foo.ccjs` next to `utils/foo.ccjs` on a
+   * case-sensitive file system. Which one is the script can't be told, so neither is synced.
+   */
+  ambiguous: Map<string, string[]>;
+}
+
+/**
+ * Read every script file under `rootDir`. A script's logical path is its location relative to the
+ * root, minus the extension, with folder names lowercased as brainCloud stores them (the script
+ * name keeps its case). See {@link LocalTree} for paths more than one file maps to.
+ */
+export async function readLocalTree(rootDir: string): Promise<LocalTree> {
+  const found: LocalScript[] = [];
+  await walk(rootDir, rootDir, found);
+  const byLogicalPath = new Map<string, LocalScript[]>();
+  for (const script of found) {
+    byLogicalPath.set(script.path, [...(byLogicalPath.get(script.path) ?? []), script]);
+  }
+  const scripts: LocalScript[] = [];
+  const ambiguous = new Map<string, string[]>();
+  for (const [logicalPath, files] of byLogicalPath) {
+    if (files.length === 1) {
+      scripts.push(files[0]!);
+    } else {
+      ambiguous.set(logicalPath, files.map((f) => relativeFile(rootDir, f.file)).sort());
+    }
+  }
+  scripts.sort((a, b) => a.path.localeCompare(b.path));
+  return { scripts, ambiguous };
+}
+
+/** Every script under `rootDir`, sorted by path, as {@link readLocalTree} reads them (ambiguous paths left out). */
+export async function readScriptTree(rootDir: string): Promise<LocalScript[]> {
+  return (await readLocalTree(rootDir)).scripts;
+}
+
+/**
+ * Write one script to `rootDir`, creating folders as needed. Returns the absolute file path.
+ *
+ * Pass `existingFile`, the file {@link readLocalTree} read this script from, to write that file,
+ * whatever its extension and folder case. Otherwise the script is written as `<path>.ccjs`, in any
+ * existing folder whose name differs only in case.
+ */
+export async function writeScript(rootDir: string, script: ZipScript, existingFile?: string): Promise<string> {
+  const fullPath = existingFile
+    ? existingScriptFile(rootDir, script.path, existingFile)
+    : await newScriptFile(rootDir, script.path); // both throw for an unsafe path
   const { folderPath, scriptName } = splitPath(script.path);
   const metadata: ScriptMetadata = { ...script.metadata, scriptName };
   if (folderPath) {
@@ -51,9 +102,15 @@ export async function writeScriptTree(rootDir: string, scripts: ZipScript[]): Pr
   }
 }
 
-/** Delete a script file by logical path and prune any folders left empty (up to the root). */
-export async function deleteScript(rootDir: string, scriptPath: string): Promise<void> {
-  const fullPath = scriptFilePath(rootDir, scriptPath);
+/**
+ * Delete a script file by logical path and prune any folders left empty (up to the root). Pass
+ * `existingFile`, the file {@link readLocalTree} read the script from, to delete that file;
+ * otherwise `<path>.ccjs` is deleted.
+ */
+export async function deleteScript(rootDir: string, scriptPath: string, existingFile?: string): Promise<void> {
+  const fullPath = existingFile
+    ? existingScriptFile(rootDir, scriptPath, existingFile)
+    : scriptFilePath(rootDir, scriptPath);
   await fs.rm(fullPath, { force: true });
   await pruneEmptyDirs(path.dirname(fullPath), rootDir);
 }
@@ -83,7 +140,7 @@ export function scriptFilePath(rootDir: string, logicalPath: string): string {
 // internals
 // --------------------------------------------------------------------------------------------
 
-async function walk(dir: string, rootDir: string, out: ZipScript[]): Promise<void> {
+async function walk(dir: string, rootDir: string, out: LocalScript[]): Promise<void> {
   let entries: Dirent<string>[];
   try {
     entries = await fs.readdir(dir, { withFileTypes: true });
@@ -101,10 +158,75 @@ async function walk(dir: string, rootDir: string, out: ZipScript[]): Promise<voi
     } else if (entry.isFile() && hasScriptExtension(entry.name)) {
       const content = await fs.readFile(full, 'utf8');
       const parsed = parseCcjs(content);
-      const rel = path.relative(rootDir, full).split(path.sep).join('/');
-      out.push({ path: stripExtension(rel), body: parsed.body, metadata: parsed.metadata });
+      out.push({ path: logicalPathOf(rootDir, full), body: parsed.body, metadata: parsed.metadata, file: full });
     }
   }
+}
+
+/** The logical path of a script file under `rootDir`: folders lowercased, extension dropped. */
+function logicalPathOf(rootDir: string, file: string): string {
+  const segments = relativeFile(rootDir, file).split('/');
+  const name = stripExtension(segments.pop()!);
+  return [...segments.map((s) => s.toLowerCase()), name].join('/');
+}
+
+/** `file` relative to `rootDir`, with forward slashes. */
+function relativeFile(rootDir: string, file: string): string {
+  return path.relative(path.resolve(rootDir), path.resolve(file)).split(path.sep).join('/');
+}
+
+/**
+ * `existingFile`, checked to be a script file inside `rootDir` that holds `logicalPath`, so a write
+ * or delete given the wrong file throws rather than touch it.
+ */
+function existingScriptFile(rootDir: string, logicalPath: string, existingFile: string): string {
+  scriptFilePath(rootDir, logicalPath); // throws for an unsafe path
+  const fullPath = path.resolve(existingFile);
+  const rel = path.relative(path.resolve(rootDir), fullPath);
+  if (rel === '' || rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) {
+    throw new Error(`Refusing script file "${existingFile}": it is outside the sync folder`);
+  }
+  if (!hasScriptExtension(fullPath) || logicalPathOf(rootDir, fullPath) !== normalizeLogicalPath(logicalPath)) {
+    throw new Error(`Refusing script file "${existingFile}": it does not hold script "${logicalPath}"`);
+  }
+  return fullPath;
+}
+
+/**
+ * The file for a script that has none yet: `<path>.ccjs`, under any existing folder whose name
+ * differs only in case (so a pull into a hand-made `Utils` folder doesn't add a `utils` beside it
+ * on a case-sensitive file system).
+ */
+async function newScriptFile(rootDir: string, logicalPath: string): Promise<string> {
+  scriptFilePath(rootDir, logicalPath); // throws for an unsafe path
+  const { folderPath, scriptName } = splitPath(logicalPath);
+  let dir = path.resolve(rootDir);
+  for (const folder of folderPath ? folderPath.split('/') : []) {
+    dir = path.join(dir, await existingFolderName(dir, folder));
+  }
+  return path.join(dir, `${scriptName}.ccjs`);
+}
+
+/** `folder`, or the one existing, visible folder in `parent` whose name matches it ignoring case. */
+async function existingFolderName(parent: string, folder: string): Promise<string> {
+  let entries: Dirent<string>[];
+  try {
+    entries = await fs.readdir(parent, { withFileTypes: true });
+  } catch {
+    return folder; // not there yet; mkdir creates it
+  }
+  const folders = entries.filter((e) => e.isDirectory() && !e.name.startsWith('.'));
+  if (folders.some((e) => e.name === folder)) {
+    return folder;
+  }
+  const matches = folders.filter((e) => e.name.toLowerCase() === folder);
+  return matches.length === 1 ? matches[0]!.name : folder;
+}
+
+/** A logical path with its folder names lowercased, as {@link logicalPathOf} gives it. */
+function normalizeLogicalPath(logicalPath: string): string {
+  const { folderPath, scriptName } = splitPath(logicalPath);
+  return folderPath ? `${folderPath}/${scriptName}` : scriptName;
 }
 
 async function pruneEmptyDirs(dir: string, rootDir: string): Promise<void> {
