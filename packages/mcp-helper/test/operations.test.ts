@@ -334,6 +334,21 @@ describe('sync', () => {
   const bodyOf = async (path: string) =>
     (await readScriptTree(root)).find((s) => s.path === path)?.body;
 
+  it('auto-merges when the base version from brainCloud ends with a newline', async () => {
+    // brainCloud keeps a script's final newline; a parsed local or exported body has it stripped.
+    const b = fakeBuilder({ svc: { scriptId: 's1', version: 1, body: 'a\nb\nc\n' } });
+    await pull(root, TICKET, BRANCH, { fetch: b.fetch, now: NOW });
+    b.editRemote('svc', 'A\nb\nc\n');                       // remote changes line 1
+    await writeScript(root, { path: 'svc', body: 'a\nb\nc\nd' }); // local appends a line
+
+    const r = await sync(root, TICKET, BRANCH, { fetch: b.fetch, now: NOW });
+
+    expect(r.conflicted).toEqual([]);
+    expect(r.merged).toEqual(['svc']);
+    expect(await bodyOf('svc')).toBe('A\nb\nc\nd');
+    expect(b.remote.svc!.body).toBe('A\nb\nc\nd');
+  });
+
   it('auto-merges non-overlapping changes on both sides', async () => {
     const b = fakeBuilder({ svc: { scriptId: 's1', version: 1, body: 'a\nb\nc' } });
     await pull(root, TICKET, BRANCH, { fetch: b.fetch, now: NOW });
@@ -596,5 +611,206 @@ describe('paths from brainCloud that would leave the sync folder', () => {
     const { fetch } = fakeBuilder(OUTSIDE_PATH);
     const plan = await syncStatus(proj, TICKET, BRANCH, { fetch });
     expect(plan.find((p) => p.path === '../out/x')!.action).toBe('rejected');
+  });
+});
+
+describe('scripts in .js files and capitalised folders', () => {
+  /** Pull `path` from `builder`, then move its local file to `rel` (relative to the root). */
+  async function pullThenMove(builder: ReturnType<typeof fakeBuilder>, logicalPath: string, rel: string) {
+    await pull(root, TICKET, BRANCH, { fetch: builder.fetch, now: NOW });
+    const target = path.join(root, ...rel.split('/'));
+    await fs.mkdir(path.dirname(target), { recursive: true });
+    await fs.rename(path.join(root, ...logicalPath.split('/')) + '.ccjs', target);
+  }
+
+  it('pull with allowDeletes deletes the .js file, so the next push does not re-create the script', async () => {
+    const builder = fakeBuilder({ 'utils/foo': { scriptId: 'f', version: 1, body: 'foo();' } });
+    await pullThenMove(builder, 'utils/foo', 'utils/foo.js');
+    expect((await syncStatus(root, TICKET, BRANCH, { fetch: builder.fetch }))[0]!.action).toBe('in-sync');
+
+    delete builder.remote['utils/foo'];
+    const result = await pull(root, TICKET, BRANCH, { fetch: builder.fetch, now: NOW, allowDeletes: true });
+
+    expect(result.deleted).toEqual(['utils/foo']);
+    await expect(fs.access(path.join(root, 'utils', 'foo.js'))).rejects.toThrow();
+    expect(await syncStatus(root, TICKET, BRANCH, { fetch: builder.fetch })).toEqual([]);
+    const pushed = await push(root, TICKET, BRANCH, { fetch: builder.fetch, now: NOW });
+    expect(pushed.pushed).toEqual([]);
+    expect(builder.remote['utils/foo']).toBeUndefined();
+  });
+
+  it('sync with allowDeletes deletes the .js file too', async () => {
+    const builder = fakeBuilder({ foo: { scriptId: 'f', version: 1, body: 'foo();' } });
+    await pullThenMove(builder, 'foo', 'foo.cloudcode.js');
+    delete builder.remote.foo;
+
+    const result = await sync(root, TICKET, BRANCH, { fetch: builder.fetch, now: NOW, allowDeletes: true });
+
+    expect(result.deletedLocal).toEqual(['foo']);
+    expect(await readScriptTree(root)).toEqual([]);
+  });
+
+  it('pull writes a remote change into the .js file, not a .ccjs beside it', async () => {
+    const builder = fakeBuilder({ 'utils/foo': { scriptId: 'f', version: 1, body: 'v1();' } });
+    await pullThenMove(builder, 'utils/foo', 'utils/foo.js');
+    builder.editRemote('utils/foo', 'v2();');
+
+    const result = await pull(root, TICKET, BRANCH, { fetch: builder.fetch, now: NOW });
+
+    expect(result.pulled).toEqual(['utils/foo']);
+    expect(await fs.readdir(path.join(root, 'utils'))).toEqual(['foo.js']);
+    const [script] = await readScriptTree(root);
+    expect(script!.body).toBe('v2();');
+    expect((await syncStatus(root, TICKET, BRANCH, { fetch: builder.fetch }))[0]!.action).toBe('in-sync');
+  });
+
+  it('sync writes a clean merge into the .js file', async () => {
+    const builder = fakeBuilder({ foo: { scriptId: 'f', version: 1, body: 'a\nb\nc' } });
+    await pullThenMove(builder, 'foo', 'foo.js');
+    builder.editRemote('foo', 'a\nb\nC');
+    const [local] = await readScriptTree(root);
+    await writeScript(root, { path: 'foo', body: 'A\nb\nc', metadata: local!.metadata }, local!.file);
+
+    const result = await sync(root, TICKET, BRANCH, { fetch: builder.fetch, now: NOW });
+
+    expect(result.merged).toEqual(['foo']);
+    expect((await fs.readdir(root)).filter((f) => !f.startsWith('.'))).toEqual(['foo.js']);
+    expect((await readScriptTree(root))[0]!.body).toBe('A\nb\nC');
+  });
+
+  it('a script in a capitalised folder matches its brainCloud script, and is deleted from there', async () => {
+    const builder = fakeBuilder({ 'tools/foo': { scriptId: 'f', version: 1, body: 'foo();' } });
+    await pull(root, TICKET, BRANCH, { fetch: builder.fetch, now: NOW });
+    // two steps, so the rename also works on a case-insensitive file system
+    await fs.rename(path.join(root, 'tools'), path.join(root, 'tmp-tools'));
+    await fs.rename(path.join(root, 'tmp-tools'), path.join(root, 'Tools'));
+    expect(await syncStatus(root, TICKET, BRANCH, { fetch: builder.fetch })).toEqual([
+      { path: 'tools/foo', action: 'in-sync', reason: expect.any(String) },
+    ]);
+
+    delete builder.remote['tools/foo'];
+    const result = await pull(root, TICKET, BRANCH, { fetch: builder.fetch, now: NOW, allowDeletes: true });
+
+    expect(result.deleted).toEqual(['tools/foo']);
+    expect(await readScriptTree(root)).toEqual([]);
+  });
+
+  it('skips a script two local files hold, keeps its base record, and pushes or deletes nothing', async () => {
+    const builder = fakeBuilder({ foo: { scriptId: 'f', version: 1, body: 'foo();' } });
+    await pull(root, TICKET, BRANCH, { fetch: builder.fetch, now: NOW });
+    await fs.writeFile(path.join(root, 'foo.js'), buildCcjs('changed();', { scriptName: 'foo' }), 'utf8');
+
+    const [status] = await syncStatus(root, TICKET, BRANCH, { fetch: builder.fetch });
+    expect(status!.action).toBe('rejected');
+    expect(status!.reason).toContain('foo.ccjs, foo.js');
+
+    const result = await sync(root, TICKET, BRANCH, { fetch: builder.fetch, now: NOW, allowDeletes: true });
+    expect(result.rejected).toEqual(['foo']);
+    expect(builder.imports).toHaveLength(0);
+    expect(builder.remote.foo!.version).toBe(1);
+    expect((await readLocalState(root))[BRANCH]!.scripts.foo).toBeDefined();
+
+    // once the extra file is gone, the script syncs from its base again: a plain push, not a conflict
+    await fs.rm(path.join(root, 'foo.ccjs'));
+    expect((await syncStatus(root, TICKET, BRANCH, { fetch: builder.fetch }))[0]!.action).toBe('push');
+  });
+
+  it('reports two local files for a script that has no base or brainCloud record', async () => {
+    await fs.writeFile(path.join(root, 'foo.js'), buildCcjs('a();', { scriptName: 'foo' }), 'utf8');
+    await fs.writeFile(path.join(root, 'foo.ccjs'), buildCcjs('b();', { scriptName: 'foo' }), 'utf8');
+    const builder = fakeBuilder();
+
+    const plan = await syncStatus(root, TICKET, BRANCH, { fetch: builder.fetch });
+    expect(plan.map((p) => [p.path, p.action])).toEqual([['foo', 'rejected']]);
+    expect((await push(root, TICKET, BRANCH, { fetch: builder.fetch, now: NOW })).pushed).toEqual([]);
+    expect(builder.imports).toHaveLength(0);
+  });
+});
+
+describe('review follow-ups', () => {
+  // A safeguard, not a case brainCloud produces: it refuses folder names with capitals and lowercases
+  // the folders of an import. This checks the helper applies the same folder rule to both sides.
+  it('safeguard: lowercases a brainCloud folder name as it does a local one', async () => {
+    const builder = fakeBuilder({ 'Utils/foo': { scriptId: 'f', version: 1, body: 'foo();' } });
+    const result = await pull(root, TICKET, BRANCH, { fetch: builder.fetch, now: NOW });
+    expect(result.pulled).toEqual(['utils/foo']);
+    expect(result.missingFromExport).toEqual([]);
+    expect(await syncStatus(root, TICKET, BRANCH, { fetch: builder.fetch })).toEqual([
+      { path: 'utils/foo', action: 'in-sync', reason: expect.any(String) },
+    ]);
+  });
+
+  it('rejects an unsafe path two files hold as unsafe, and drops its base record', async () => {
+    const dir = path.join(root, '  ');
+    await fs.mkdir(dir);
+    await fs.writeFile(path.join(dir, 'x.js'), buildCcjs('a();', { scriptName: 'x' }), 'utf8');
+    await fs.writeFile(path.join(dir, 'x.ccjs'), buildCcjs('b();', { scriptName: 'x' }), 'utf8');
+    const state = await readLocalState(root);
+    getOrCreateBranchState(state, BRANCH).scripts['  /x'] = { scriptId: 'x', version: 1, sha256: 'h' };
+    await writeLocalState(root, state);
+    const builder = fakeBuilder();
+
+    const [status] = await syncStatus(root, TICKET, BRANCH, { fetch: builder.fetch, confirmAppName: 'MyApp' });
+    expect(status).toEqual({ path: '  /x', action: 'rejected', reason: expect.stringContaining('segment') });
+
+    await push(root, TICKET, BRANCH, { fetch: builder.fetch, now: NOW, confirmAppName: 'MyApp' });
+    expect((await readLocalState(root))[BRANCH]!.scripts['  /x']).toBeUndefined();
+  });
+});
+
+describe('brainCloud script listings', () => {
+  const counting = (builder: ReturnType<typeof fakeBuilder>) => {
+    const calls = { listings: 0 };
+    const fetch: FetchLike = (url, init) => {
+      if (url.includes('/script?versionOnly')) calls.listings++;
+      return builder.fetch(url, init);
+    };
+    return { fetch, calls };
+  };
+
+  it('pull lists brainCloud\'s scripts once', async () => {
+    const { fetch, calls } = counting(fakeBuilder({ a: { scriptId: 'a', version: 1, body: 'a();' } }));
+    expect((await pull(root, TICKET, BRANCH, { fetch, now: NOW })).pulled).toEqual(['a']);
+    expect(calls.listings).toBe(1);
+  });
+
+  it('sync lists them once to plan and once to settle the base records', async () => {
+    const builder = fakeBuilder({ a: { scriptId: 'a', version: 1, body: 'a();' } });
+    await pull(root, TICKET, BRANCH, { fetch: builder.fetch, now: NOW });
+    builder.editRemote('a', 'a2();');
+    const { fetch, calls } = counting(builder);
+    expect((await sync(root, TICKET, BRANCH, { fetch, now: NOW })).pulled).toEqual(['a']);
+    expect(calls.listings).toBe(2);
+  });
+});
+
+describe('a script deleted on both sides', () => {
+  async function deletedOnBothSides() {
+    const builder = fakeBuilder({ gone: { scriptId: 'g', version: 1, body: 'x();' }, kept: { scriptId: 'k', version: 1, body: 'k();' } });
+    await pull(root, TICKET, BRANCH, { fetch: builder.fetch, now: NOW });
+    await fs.rm(path.join(root, 'gone.ccjs'));
+    delete builder.remote.gone;
+    return builder;
+  }
+
+  it('sync clears its base record and no longer lists it as in sync', async () => {
+    const builder = await deletedOnBothSides();
+    const first = await sync(root, TICKET, BRANCH, { fetch: builder.fetch, now: NOW });
+    expect(first.inSync).toEqual(['kept']);
+    expect((await readLocalState(root))[BRANCH]!.scripts.gone).toBeUndefined();
+    expect((await syncStatus(root, TICKET, BRANCH, { fetch: builder.fetch })).map((p) => p.path)).toEqual(['kept']);
+  });
+
+  it('pull clears its base record', async () => {
+    const builder = await deletedOnBothSides();
+    await pull(root, TICKET, BRANCH, { fetch: builder.fetch, now: NOW });
+    expect((await readLocalState(root))[BRANCH]!.scripts.gone).toBeUndefined();
+  });
+
+  it('push clears its base record, even with nothing to push', async () => {
+    const builder = await deletedOnBothSides();
+    const result = await push(root, TICKET, BRANCH, { fetch: builder.fetch, now: NOW });
+    expect(result.pushed).toEqual([]);
+    expect((await readLocalState(root))[BRANCH]!.scripts.gone).toBeUndefined();
   });
 });
