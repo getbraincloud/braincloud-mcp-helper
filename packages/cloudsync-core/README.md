@@ -51,11 +51,8 @@ import { classifyScripts } from '@braincloud/cloudsync-core';
 const statuses = classifyScripts({ local, base, remote });
 // → [{ path, action, reason }], action ∈
 //   in-sync | pull | push | pull-new | push-new | converged | conflict | delete-local | delete-remote
-//   | clear-base | rejected
+//   | rejected
 ```
-
-`clear-base` is a script deleted on both sides since the last sync: nothing moves, and the host
-should drop its base record.
 
 A path that is not a safe local file path is classified `rejected` whatever its state, and
 `expandExportZip` drops it (`readExportZip` also returns the dropped paths, so a host can

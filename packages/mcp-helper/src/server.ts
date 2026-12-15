@@ -62,9 +62,7 @@ export function createServer(): McpServer {
       title: 'Cloud-code sync status',
       description:
         'Dry-run: classify every cloud-code script for the branch (in-sync / pull / push / ' +
-        'conflict / pull-new / push-new / delete-local / delete-remote / clear-base / rejected). ' +
-        '"clear-base" is a script deleted on both sides: pull, push and sync drop its sync record. ' +
-        '"rejected" marks a ' +
+        'conflict / pull-new / push-new / delete-local / delete-remote / rejected). "rejected" marks a ' +
         'path that is not a safe local file path (e.g. a ".." folder); pull and sync skip it. ' +
         'Always safe — no writes. ' +
         'Use a "read" ticket from getSyncTicket.',
