@@ -728,7 +728,9 @@ describe('scripts in .js files and capitalised folders', () => {
 });
 
 describe('review follow-ups', () => {
-  it('matches a brainCloud path whose folder has capitals to the lowercased local path', async () => {
+  // A safeguard, not a case brainCloud produces: it refuses folder names with capitals and lowercases
+  // the folders of an import. This checks the helper applies the same folder rule to both sides.
+  it('safeguard: lowercases a brainCloud folder name as it does a local one', async () => {
     const builder = fakeBuilder({ 'Utils/foo': { scriptId: 'f', version: 1, body: 'foo();' } });
     const result = await pull(root, TICKET, BRANCH, { fetch: builder.fetch, now: NOW });
     expect(result.pulled).toEqual(['utils/foo']);
