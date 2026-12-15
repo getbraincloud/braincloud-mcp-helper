@@ -45,3 +45,28 @@ export function unsafePathReason(logicalPath: string): string | undefined {
 export function isSafeLogicalPath(logicalPath: string): boolean {
   return unsafePathReason(logicalPath) === undefined;
 }
+
+/**
+ * Whether a brainCloud script's own name has a '/' in it (a leading or trailing one does not count).
+ * brainCloud no longer lets one be made, but some apps hold them: one at the root named
+ * "utilities/errors", say. Running "utilities/errors" runs the script "errors" in the folder
+ * "utilities", so such a script can't be run by its name, and any logical path for it is another
+ * script's or a wrong one. A sync client never syncs it.
+ */
+export function scriptNameHasSlash(scriptName: string): boolean {
+  return trimSlashes(scriptName).includes('/');
+}
+
+/**
+ * How a sync client names a script whose own name has a '/' in it: its folder, then its name in quotes
+ * (`"utilities/errors"`, `a/"b/c"`). No logical path has a quote, so this never matches one. The
+ * version listing and the export zip give the same label.
+ */
+export function misnamedScriptLabel(folderPath: string, scriptName: string): string {
+  const folder = trimSlashes(folderPath).toLowerCase();
+  return `${folder ? `${folder}/` : ''}"${trimSlashes(scriptName)}"`;
+}
+
+function trimSlashes(value: string): string {
+  return value.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+}

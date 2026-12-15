@@ -232,11 +232,25 @@ export function parseRemoteScripts(body: unknown): RemoteScript[] {
     }
     const fullPath = typeof entry.scriptFullPath === 'string' ? entry.scriptFullPath : scriptName;
     const path = fullPath.replace(/^\/+|\/+$/g, '');
-    const lastSlash = path.lastIndexOf('/');
-    const folderPath = lastSlash === -1 ? '' : path.slice(0, lastSlash);
-    out.push({ scriptId, scriptName, folderPath, path, version });
+    out.push({ scriptId, scriptName, folderPath: folderOf(path, scriptName), path, version });
   }
   return out;
+}
+
+/**
+ * The folder part of a listed script's full path. It is what precedes the script's own name, not
+ * what precedes the last '/': brainCloud holds some scripts whose own name contains '/', and a
+ * root-level script named "utilities/errors" is in no folder.
+ */
+function folderOf(path: string, scriptName: string): string {
+  if (path === scriptName) {
+    return '';
+  }
+  if (path.endsWith(`/${scriptName}`)) {
+    return path.slice(0, path.length - scriptName.length - 1);
+  }
+  const lastSlash = path.lastIndexOf('/');
+  return lastSlash === -1 ? '' : path.slice(0, lastSlash);
 }
 
 function assertNotExpired(ticket: SyncTicket): void {

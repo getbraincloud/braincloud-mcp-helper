@@ -144,4 +144,27 @@ describe('readExportZip', () => {
     const zip = buildImportZip([{ path: 'utils/ok', body: 'ok();' }]);
     expect(readExportZip(zip).rejected).toEqual([]);
   });
+
+  it('rejects a script whose own name contains "/" under its quoted name, rather than doubling its folder', () => {
+    // As brainCloud exports them: entries named by full path, metadata with the script's own name and no
+    // folderPath. A root-level script named "utilities/errors" gets the real script's entry name.
+    const zip = zipSync({
+      'utilities/errors.ccjs': strToU8(buildCcjs('copy();', { scriptName: 'utilities/errors' })),
+      'nofolder/orphan.ccjs': strToU8(buildCcjs('orphan();', { scriptName: 'nofolder/orphan' })),
+      'streakquest/postScore.ccjs': strToU8(buildCcjs('ps();', { scriptName: 'postScore' })),
+      'a/b/c.ccjs': strToU8(buildCcjs('abc();', { scriptName: 'b/c' })),
+      // an explicit folderPath is taken as the folder
+      'x.ccjs': strToU8(buildCcjs('x();', { scriptName: 'd/e', folderPath: '' })),
+    });
+    const { scripts, rejected } = readExportZip(zip);
+    expect(scripts.map((s) => s.path)).toEqual(['streakquest/postScore']);
+    const reason = "its own name contains '/'";
+    expect(rejected).toEqual([
+      { path: '"d/e"', reason },
+      { path: '"nofolder/orphan"', reason },
+      { path: '"utilities/errors"', reason },
+      { path: 'a/"b/c"', reason },
+    ]);
+    expect(expandExportZip(zip).map((s) => s.path)).toEqual(['streakquest/postScore']);
+  });
 });

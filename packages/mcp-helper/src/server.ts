@@ -65,7 +65,10 @@ export function createServer(): McpServer {
         'conflict / pull-new / push-new / delete-local / delete-remote / clear-base / rejected). ' +
         '"clear-base" is a script deleted on both sides: pull, push and sync drop its sync record. ' +
         '"rejected" marks a ' +
-        'path that is not a safe local file path (e.g. a ".." folder); pull and sync skip it. ' +
+        'path that is not a safe local file path (e.g. a ".." folder); pull and sync skip it. It also ' +
+        'marks a brainCloud script whose own name contains "/", shown as its name in quotes (e.g. ' +
+        '"utilities/errors" at the root): it can\'t be run by that name and is never synced, and its ' +
+        'reason says to rename or delete it. ' +
         'Always safe — no writes. ' +
         'Use a "read" ticket from getSyncTicket.',
       inputSchema: {
@@ -95,9 +98,10 @@ export function createServer(): McpServer {
         'Apply brainCloud → local for non-conflicting changes (pull / pull-new). Conflicts and ' +
         'local-only changes are left untouched and reported in "skipped". Local deletes only happen ' +
         'with allowDeletes=true. A script whose path is not a safe local file path (e.g. a ".." folder) ' +
-        'is never written; it is reported in "skipped" with action "rejected". A changed script ' +
-        'missing from brainCloud\'s export is listed in "missingFromExport", and stays in "skipped" ' +
-        'with a reason saying so. Use a "read" ticket from getSyncTicket.',
+        'is never written; it is reported in "skipped" with action "rejected", as is a brainCloud ' +
+        'script whose own name contains "/" (shown in quotes; its reason says to rename or delete it). ' +
+        'A changed script missing from brainCloud\'s export is listed in "missingFromExport", and ' +
+        'stays in "skipped" with a reason saying so. Use a "read" ticket from getSyncTicket.',
       inputSchema: {
         rootDir: rootDirField,
         ticket: ticketSchema,
@@ -157,7 +161,8 @@ export function createServer(): McpServer {
         'reported in "conflicted" for you to resolve, then re-run sync. Deletions (delete-local / ' +
         'delete-remote) are applied only when allowDeletes=true. A script whose path is not a safe ' +
         'local file path (e.g. a ".." folder) is never written or deleted; it is reported in ' +
-        '"rejected". A changed script missing from brainCloud\'s export is reported in ' +
+        '"rejected", as is a brainCloud script whose own name contains "/" (shown in quotes; run status ' +
+        'for why). A changed script missing from brainCloud\'s export is reported in ' +
         '"missingFromExport". Requires a "write" ticket from getSyncTicket (refused for a ' +
         'live-locked app).',
       inputSchema: {

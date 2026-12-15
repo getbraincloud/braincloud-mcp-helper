@@ -39,6 +39,21 @@ describe('parseRemoteScripts', () => {
     ]);
   });
 
+  it('takes the folder from what precedes the script\'s own name, which can contain "/"', () => {
+    const parsed = parseRemoteScripts({
+      scripts: [
+        { scriptId: 'c', scriptName: 'utilities/errors', scriptFullPath: 'utilities/errors', version: 1 },
+        { scriptId: 'd', scriptName: 'b/c', scriptFullPath: '/a/b/c', version: 1 },
+        { scriptId: 'r', scriptName: 'errors', scriptFullPath: 'utilities/errors', version: 1 },
+      ],
+    });
+    expect(parsed.map((s) => [s.path, s.folderPath])).toEqual([
+      ['utilities/errors', ''],
+      ['a/b/c', 'a'],
+      ['utilities/errors', 'utilities'],
+    ]);
+  });
+
   it('skips malformed entries and returns [] when absent', () => {
     expect(parseRemoteScripts({})).toEqual([]);
     expect(parseRemoteScripts({ scripts: [{ scriptName: 'x' }] })).toEqual([]);

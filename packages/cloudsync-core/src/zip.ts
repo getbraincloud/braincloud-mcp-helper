@@ -1,6 +1,6 @@
 import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate';
 import { buildCcjs, parseCcjs, type ScriptMetadata } from './metadata';
-import { unsafePathReason } from './paths';
+import { misnamedScriptLabel, scriptNameHasSlash, unsafePathReason } from './paths';
 
 /**
  * A script in its on-disk/logical form for zipping. `path` is the full logical path including the
@@ -48,8 +48,9 @@ export function buildImportZip(scripts: ZipScript[]): Uint8Array {
  * Expand an export zip (`GET /script?export=true`) into scripts. Each `.js` / `.ccjs` /
  * `.cloudcode.js` entry is parsed; the logical path is taken from the metadata block's
  * `folderPath` + `scriptName` when present, otherwise derived from the entry path. Directories,
- * hidden files and non-script entries are skipped, and so is any script whose logical path is not
- * safe to write locally (see `isSafeLogicalPath`): a `..` folder, for example. The version listing
+ * hidden files and non-script entries are skipped, and so is a script whose own name contains '/'
+ * (see {@link readExportZip}) or whose logical path is not safe to write locally (see
+ * `isSafeLogicalPath`): a `..` folder, for example. The version listing
  * normally carries the same path, and `classifyScripts` reports it as `rejected` there. To learn
  * which scripts were dropped as unsafe, use {@link readExportZip}.
  */
@@ -68,6 +69,12 @@ export interface RejectedZipScript {
  * write locally. A host reports those as rejected, so a script that is listed but cannot be written
  * is never silently skipped. The export's path can differ from the version listing's for the same
  * script, so a host should not assume a rejected path also appears in its listing.
+ *
+ * A script whose own name (its metadata `scriptName`) contains '/' is rejected too. brainCloud holds a
+ * few: one at the root named "utilities/errors", say, which can't be run by that name, since that runs
+ * the script "errors" in the folder "utilities". Any logical path built for it would be that script's,
+ * or a wrong one. It is rejected under its folder and its quoted name (`"utilities/errors"`,
+ * `a/"b/c"`), a label no logical path can match.
  */
 export function readExportZip(data: Uint8Array): { scripts: ZipScript[]; rejected: RejectedZipScript[] } {
   const entries = unzipSync(data);
@@ -84,6 +91,15 @@ export function readExportZip(data: Uint8Array): { scripts: ZipScript[]; rejecte
     }
 
     const parsed = parseCcjs(strFromU8(bytes));
+    if (typeof parsed.metadata.scriptName === 'string' && scriptNameHasSlash(parsed.metadata.scriptName)) {
+      const ownName = parsed.metadata.scriptName.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+      const folder =
+        typeof parsed.metadata.folderPath === 'string'
+          ? parsed.metadata.folderPath
+          : entryFolderBefore(stripExtension(entryName), ownName);
+      rejected.push({ path: misnamedScriptLabel(folder, ownName), reason: "its own name contains '/'" });
+      continue;
+    }
     const fromEntry = splitPath(stripExtension(entryName));
     const scriptName =
       typeof parsed.metadata.scriptName === 'string' && parsed.metadata.scriptName.trim()
@@ -124,6 +140,21 @@ function splitPath(path: string): { folderPath: string; scriptName: string } {
     folderPath: normalizeFolder(clean.slice(0, lastSlash)),
     scriptName: clean.slice(lastSlash + 1),
   };
+}
+
+/**
+ * The folder of an entry for a script whose own name contains '/': what precedes that name in the
+ * entry path, as brainCloud names entries by folder + name.
+ */
+function entryFolderBefore(entryPath: string, ownName: string): string {
+  const clean = entryPath.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  if (clean === ownName) {
+    return '';
+  }
+  if (clean.endsWith(`/${ownName}`)) {
+    return normalizeFolder(clean.slice(0, clean.length - ownName.length - 1));
+  }
+  return splitPath(clean).folderPath;
 }
 
 /** Lowercase + trim slashes — folder names are lowercase by convention. */
