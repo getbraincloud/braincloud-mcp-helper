@@ -94,8 +94,6 @@ interface SyncPlan {
   ambiguous: Set<string>;
   /** brainCloud's scripts as the plan listed them, by logical path. */
   remoteMeta: Map<string, RemoteScript>;
-  /** Base records for scripts deleted on both sides, to be cleared. */
-  deletedOnBothSides: string[];
 }
 
 async function planSync(
@@ -138,15 +136,11 @@ async function planSync(
     }
   }
   statuses.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
-  const deletedOnBothSides = Object.keys(base).filter(
-    (path) => !localTree.has(path) && !tree.ambiguous.has(path) && !remote[path]
-  );
   return {
     statuses,
     localTree,
     ambiguous: new Set(ambiguous.keys()),
     remoteMeta: byPathRemote(remoteScripts),
-    deletedOnBothSides,
   };
 }
 
@@ -324,7 +318,6 @@ export async function sync(
   await recordBranchMapping(rootDir, branch, ticket);
   const remoteMeta = syncPlan.remoteMeta;
   const localTree = syncPlan.localTree;
-  const deletedOnBothSides = new Set(syncPlan.deletedOnBothSides);
   const local = await readLocalState(rootDir);
   const baseScripts = local[branch]?.scripts ?? {};
 
@@ -349,12 +342,12 @@ export async function sync(
     const path = status.path;
     switch (status.action) {
       case 'in-sync':
-        if (deletedOnBothSides.has(path)) {
-          // gone from both sides: nothing left to sync, so the base record goes too
-          removeBranchScript(local, branch, path);
-        } else {
-          result.inSync.push(path);
-        }
+        result.inSync.push(path);
+        break;
+
+      case 'clear-base':
+        // gone from both sides: nothing left to sync, so the base record goes too
+        removeBranchScript(local, branch, path);
         break;
 
       case 'rejected':
@@ -508,25 +501,24 @@ const NOT_IN_EXPORT_REASON =
   'listed by brainCloud as changed, but not in its export under this path, so it was not written';
 
 /**
- * Drop the base records nothing will sync again: an unsafe (rejected) path's, which an earlier helper
- * may have left, and a script's deleted on both sides. An ambiguous path keeps its record.
+ * Drop the base records nothing will sync again: a script's deleted on both sides (`clear-base`), and
+ * an unsafe (rejected) path's, which an earlier helper may have left. An ambiguous path keeps its
+ * record.
  */
 function dropStaleBaseRecords(local: BcSyncLocal, branch: string, plan: SyncPlan): void {
   for (const p of plan.statuses) {
-    if (p.action === 'rejected' && !plan.ambiguous.has(p.path)) {
+    if (isStaleBaseRecord(p, plan)) {
       removeBranchScript(local, branch, p.path);
     }
-  }
-  for (const path of plan.deletedOnBothSides) {
-    removeBranchScript(local, branch, path);
   }
 }
 
 function hasStaleBaseRecords(plan: SyncPlan): boolean {
-  return (
-    plan.deletedOnBothSides.length > 0 ||
-    plan.statuses.some((p) => p.action === 'rejected' && !plan.ambiguous.has(p.path))
-  );
+  return plan.statuses.some((p) => isStaleBaseRecord(p, plan));
+}
+
+function isStaleBaseRecord(p: ScriptStatus, plan: SyncPlan): boolean {
+  return p.action === 'clear-base' || (p.action === 'rejected' && !plan.ambiguous.has(p.path));
 }
 
 /**

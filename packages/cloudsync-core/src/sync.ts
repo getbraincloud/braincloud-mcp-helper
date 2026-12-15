@@ -23,6 +23,8 @@ export type SyncAction =
   | 'conflict'
   | 'delete-local'
   | 'delete-remote'
+  /** Deleted on both sides since the last sync: nothing to transfer; clear the base record. */
+  | 'clear-base'
   /** Not a safe local file path (e.g. a `..` folder); never written or deleted. */
   | 'rejected';
 
@@ -82,7 +84,7 @@ export function classifyScript(cmp: ScriptComparison): ScriptStatus {
 
   // Both deleted since base — base is stale; nothing to transfer.
   if (!local && !remote) {
-    return status('in-sync', 'deleted on both sides; clear base record');
+    return status('clear-base', 'deleted on both sides; clear base record');
   }
 
   // Remote deleted.
