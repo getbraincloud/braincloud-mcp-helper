@@ -10,8 +10,9 @@ import {
   type BcSyncLocal,
   type ScriptStatus,
   type ZipScript,
+  unsafePathReason,
 } from '@braincloud/cloudsync-core';
-import { readLocalTree, writeScript, deleteScript, type LocalScript } from './fs-tree.js';
+import { readLocalTree, writeScript, deleteScript, normalizeLogicalPath, type LocalScript } from './fs-tree.js';
 import {
   appIdFromBaseUrl,
   deleteRemoteScript,
@@ -109,13 +110,23 @@ async function planSync(
   for (const script of tree.scripts) {
     local[script.path] = { hash: computeSyncHash({ body: script.body, metadata: script.metadata ?? {} }) };
   }
+  // An unsafe path is rejected as unsafe even when two files hold it, and its base record dropped
+  // as any unsafe path's is: the placeholder only puts it in classifyScripts' union.
+  const ambiguous = new Map<string, string[]>();
+  for (const [path, files] of tree.ambiguous) {
+    if (unsafePathReason(path)) {
+      local[path] = { hash: '' };
+    } else {
+      ambiguous.set(path, files);
+    }
+  }
   const base = (await readLocalState(rootDir))[branch]?.scripts ?? {};
   const remote = remoteVersionMap(await listRemoteScripts(ticket, options));
   const statuses = classifyScripts({ local, base, remote }).map((status) => {
-    const files = tree.ambiguous.get(status.path);
+    const files = ambiguous.get(status.path);
     return files ? { path: status.path, action: 'rejected' as const, reason: ambiguousReason(files) } : status;
   });
-  for (const [path, files] of tree.ambiguous) {
+  for (const [path, files] of ambiguous) {
     // an ambiguous path with no base or remote record is not in classifyScripts' union
     if (!statuses.some((s) => s.path === path)) {
       statuses.push({ path, action: 'rejected', reason: ambiguousReason(files) });
@@ -125,7 +136,7 @@ async function planSync(
   const deletedOnBothSides = Object.keys(base).filter(
     (path) => !localTree.has(path) && !tree.ambiguous.has(path) && !remote[path]
   );
-  return { statuses, localTree, ambiguous: new Set(tree.ambiguous.keys()), deletedOnBothSides };
+  return { statuses, localTree, ambiguous: new Set(ambiguous.keys()), deletedOnBothSides };
 }
 
 function ambiguousReason(files: string[]): string {
@@ -163,7 +174,7 @@ export async function pull(
 
   if (toPull.size > 0) {
     const exported = readExportZip(await exportScriptsZip(ticket, options));
-    const remoteContent = byPath(exported.scripts);
+    const remoteContent = byNormalizedPath(exported.scripts);
     const remoteMeta = byPathRemote(await listRemoteScripts(ticket, options));
     exportRejected.push(...exportRejectedStatuses(exported.rejected, plan));
     for (const path of toPull) {
@@ -313,7 +324,7 @@ export async function sync(
   const exported = needsRemoteBodies
     ? readExportZip(await exportScriptsZip(ticket, options))
     : { scripts: [], rejected: [] };
-  const remoteBodies = byPath(exported.scripts);
+  const remoteBodies = byNormalizedPath(exported.scripts);
 
   const result: SyncResult = {
     pulled: [], pushed: [], merged: [], converged: [], conflicted: [],
@@ -477,7 +488,7 @@ function normalizeBody(body: string): string {
 function remoteVersionMap(scripts: RemoteScript[]): Record<string, { version: number }> {
   const out: Record<string, { version: number }> = {};
   for (const script of scripts) {
-    out[script.path] = { version: script.version };
+    out[normalizeLogicalPath(script.path)] = { version: script.version };
   }
   return out;
 }
@@ -530,8 +541,22 @@ function byPath<T extends ZipScript>(scripts: T[]): Map<string, T> {
   return new Map(scripts.map((s) => [s.path, s]));
 }
 
+/**
+ * brainCloud's scripts by logical path, with folder names lowercased as local paths are
+ * (brainCloud stores them lowercase, so this changes nothing for its own folders).
+ */
 function byPathRemote(scripts: RemoteScript[]): Map<string, RemoteScript> {
-  return new Map(scripts.map((s) => [s.path, s]));
+  return new Map(scripts.map((s) => [normalizeLogicalPath(s.path), s]));
+}
+
+/** The export's scripts by logical path, with folder names lowercased, as {@link byPathRemote}. */
+function byNormalizedPath(scripts: ZipScript[]): Map<string, ZipScript> {
+  return new Map(
+    scripts.map((s) => {
+      const path = normalizeLogicalPath(s.path);
+      return [path, { ...s, path }];
+    })
+  );
 }
 
 function versionFromMeta(script: ZipScript): number {

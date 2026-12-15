@@ -712,6 +712,35 @@ describe('scripts in .js files and capitalised folders', () => {
   });
 });
 
+describe('review follow-ups', () => {
+  it('matches a brainCloud path whose folder has capitals to the lowercased local path', async () => {
+    const builder = fakeBuilder({ 'Utils/foo': { scriptId: 'f', version: 1, body: 'foo();' } });
+    const result = await pull(root, TICKET, BRANCH, { fetch: builder.fetch, now: NOW });
+    expect(result.pulled).toEqual(['utils/foo']);
+    expect(result.missingFromExport).toEqual([]);
+    expect(await syncStatus(root, TICKET, BRANCH, { fetch: builder.fetch })).toEqual([
+      { path: 'utils/foo', action: 'in-sync', reason: expect.any(String) },
+    ]);
+  });
+
+  it('rejects an unsafe path two files hold as unsafe, and drops its base record', async () => {
+    const dir = path.join(root, '  ');
+    await fs.mkdir(dir);
+    await fs.writeFile(path.join(dir, 'x.js'), buildCcjs('a();', { scriptName: 'x' }), 'utf8');
+    await fs.writeFile(path.join(dir, 'x.ccjs'), buildCcjs('b();', { scriptName: 'x' }), 'utf8');
+    const state = await readLocalState(root);
+    getOrCreateBranchState(state, BRANCH).scripts['  /x'] = { scriptId: 'x', version: 1, sha256: 'h' };
+    await writeLocalState(root, state);
+    const builder = fakeBuilder();
+
+    const [status] = await syncStatus(root, TICKET, BRANCH, { fetch: builder.fetch, confirmAppName: 'MyApp' });
+    expect(status).toEqual({ path: '  /x', action: 'rejected', reason: expect.stringContaining('segment') });
+
+    await push(root, TICKET, BRANCH, { fetch: builder.fetch, now: NOW, confirmAppName: 'MyApp' });
+    expect((await readLocalState(root))[BRANCH]!.scripts['  /x']).toBeUndefined();
+  });
+});
+
 describe('a script deleted on both sides', () => {
   async function deletedOnBothSides() {
     const builder = fakeBuilder({ gone: { scriptId: 'g', version: 1, body: 'x();' }, kept: { scriptId: 'k', version: 1, body: 'k();' } });

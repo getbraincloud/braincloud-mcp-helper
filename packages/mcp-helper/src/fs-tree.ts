@@ -223,8 +223,11 @@ async function existingFolderName(parent: string, folder: string): Promise<strin
   return matches.length === 1 ? matches[0]!.name : folder;
 }
 
-/** A logical path with its folder names lowercased, as {@link logicalPathOf} gives it. */
-function normalizeLogicalPath(logicalPath: string): string {
+/**
+ * A logical path with its folder names lowercased, as {@link readLocalTree} gives it; the script
+ * name keeps its case. Used for brainCloud's paths too, so both sides follow one rule.
+ */
+export function normalizeLogicalPath(logicalPath: string): string {
   const { folderPath, scriptName } = splitPath(logicalPath);
   return folderPath ? `${folderPath}/${scriptName}` : scriptName;
 }
