@@ -120,6 +120,8 @@ async function planSync(
       ambiguous.set(path, files);
     }
   }
+  // Base records need no folder lowercasing: one is only ever written for a path brainCloud listed,
+  // and brainCloud's folder names are lowercase (see byPathRemote).
   const base = (await readLocalState(rootDir))[branch]?.scripts ?? {};
   const remote = remoteVersionMap(await listRemoteScripts(ticket, options));
   const statuses = classifyScripts({ local, base, remote }).map((status) => {
@@ -542,8 +544,9 @@ function byPath<T extends ZipScript>(scripts: T[]): Map<string, T> {
 }
 
 /**
- * brainCloud's scripts by logical path, with folder names lowercased as local paths are
- * (brainCloud stores them lowercase, so this changes nothing for its own folders).
+ * brainCloud's scripts by logical path, with folder names lowercased as local paths are. brainCloud
+ * refuses a folder name with capitals and lowercases the folders of an import, so this changes
+ * nothing for its own paths, and two of them can't become one here.
  */
 function byPathRemote(scripts: RemoteScript[]): Map<string, RemoteScript> {
   return new Map(scripts.map((s) => [normalizeLogicalPath(s.path), s]));
