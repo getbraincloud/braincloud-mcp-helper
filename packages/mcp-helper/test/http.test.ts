@@ -45,12 +45,15 @@ describe('parseRemoteScripts', () => {
         { scriptId: 'c', scriptName: 'utilities/errors', scriptFullPath: 'utilities/errors', version: 1 },
         { scriptId: 'd', scriptName: 'b/c', scriptFullPath: '/a/b/c', version: 1 },
         { scriptId: 'r', scriptName: 'errors', scriptFullPath: 'utilities/errors', version: 1 },
+        // a "/" at either end of the name is trimmed, as it is from the path
+        { scriptId: 'e', scriptName: '/x/y/', scriptFullPath: '/x/y/', version: 1 },
       ],
     });
     expect(parsed.map((s) => [s.path, s.folderPath])).toEqual([
       ['utilities/errors', ''],
       ['a/b/c', 'a'],
       ['utilities/errors', 'utilities'],
+      ['x/y', ''],
     ]);
   });
 

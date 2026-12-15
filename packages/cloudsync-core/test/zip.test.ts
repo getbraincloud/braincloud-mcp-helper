@@ -137,7 +137,7 @@ describe('readExportZip', () => {
     ]);
     const { scripts, rejected } = readExportZip(zip);
     expect(scripts.map((s) => s.path)).toEqual(['utils/ok']);
-    expect(rejected).toEqual([{ path: '../out/x', reason: 'path has a ".." segment' }]);
+    expect(rejected).toEqual([{ path: '../out/x', reason: 'path has a ".." segment', kind: 'unsafe' }]);
   });
 
   it('returns no rejected paths for a safe export', () => {
@@ -158,12 +158,12 @@ describe('readExportZip', () => {
     });
     const { scripts, rejected } = readExportZip(zip);
     expect(scripts.map((s) => s.path)).toEqual(['streakquest/postScore']);
-    const reason = "its own name contains '/'";
+    const misnamed = { reason: "its own name contains '/'", kind: 'misnamed' };
     expect(rejected).toEqual([
-      { path: '"d/e"', reason },
-      { path: '"nofolder/orphan"', reason },
-      { path: '"utilities/errors"', reason },
-      { path: 'a/"b/c"', reason },
+      { path: '"d/e"', ...misnamed },
+      { path: '"nofolder/orphan"', ...misnamed },
+      { path: '"utilities/errors"', ...misnamed },
+      { path: 'a/"b/c"', ...misnamed },
     ]);
     expect(expandExportZip(zip).map((s) => s.path)).toEqual(['streakquest/postScore']);
   });

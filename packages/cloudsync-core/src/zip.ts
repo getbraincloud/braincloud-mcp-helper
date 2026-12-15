@@ -1,6 +1,6 @@
 import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate';
 import { buildCcjs, parseCcjs, type ScriptMetadata } from './metadata';
-import { misnamedScriptLabel, scriptNameHasSlash, unsafePathReason } from './paths';
+import { misnamedScriptLabel, scriptNameHasSlash, trimSlashes, unsafePathReason } from './paths';
 
 /**
  * A script in its on-disk/logical form for zipping. `path` is the full logical path including the
@@ -58,10 +58,15 @@ export function expandExportZip(data: Uint8Array): ZipScript[] {
   return readExportZip(data).scripts;
 }
 
-/** A script in an export zip whose logical path is not safe to write locally. */
+/** A script in an export zip that is not written locally. */
 export interface RejectedZipScript {
   path: string;
   reason: string;
+  /**
+   * `unsafe`: its logical path is not safe to write locally (`path` is that path). `misnamed`: its own
+   * name contains '/' (`path` is its folder and quoted name, see {@link readExportZip}).
+   */
+  kind: 'unsafe' | 'misnamed';
 }
 
 /**
@@ -92,12 +97,12 @@ export function readExportZip(data: Uint8Array): { scripts: ZipScript[]; rejecte
 
     const parsed = parseCcjs(strFromU8(bytes));
     if (typeof parsed.metadata.scriptName === 'string' && scriptNameHasSlash(parsed.metadata.scriptName)) {
-      const ownName = parsed.metadata.scriptName.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+      const ownName = trimSlashes(parsed.metadata.scriptName);
       const folder =
         typeof parsed.metadata.folderPath === 'string'
           ? parsed.metadata.folderPath
           : entryFolderBefore(stripExtension(entryName), ownName);
-      rejected.push({ path: misnamedScriptLabel(folder, ownName), reason: "its own name contains '/'" });
+      rejected.push({ path: misnamedScriptLabel(folder, ownName), reason: "its own name contains '/'", kind: 'misnamed' });
       continue;
     }
     const fromEntry = splitPath(stripExtension(entryName));
@@ -113,7 +118,7 @@ export function readExportZip(data: Uint8Array): { scripts: ZipScript[]; rejecte
     const path = folderPath ? `${folderPath}/${scriptName}` : scriptName;
     const unsafe = unsafePathReason(path);
     if (unsafe) {
-      rejected.push({ path, reason: unsafe }); // would resolve outside the sync folder
+      rejected.push({ path, reason: unsafe, kind: 'unsafe' }); // would resolve outside the sync folder
       continue;
     }
     scripts.push({ path, body: parsed.body, metadata: parsed.metadata });

@@ -59,14 +59,15 @@ export function scriptNameHasSlash(scriptName: string): boolean {
 
 /**
  * How a sync client names a script whose own name has a '/' in it: its folder, then its name in quotes
- * (`"utilities/errors"`, `a/"b/c"`). No logical path has a quote, so this never matches one. The
- * version listing and the export zip give the same label.
+ * (`"utilities/errors"`, `a/"b/c"`). brainCloud's folder and script names can't hold a quote, so this
+ * never matches a path it lists. The version listing and the export zip give the same label.
  */
 export function misnamedScriptLabel(folderPath: string, scriptName: string): string {
   const folder = trimSlashes(folderPath).toLowerCase();
   return `${folder ? `${folder}/` : ''}"${trimSlashes(scriptName)}"`;
 }
 
-function trimSlashes(value: string): string {
+/** `value` with backslashes as '/', and no leading or trailing '/'. */
+export function trimSlashes(value: string): string {
   return value.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
 }

@@ -242,7 +242,8 @@ export function parseRemoteScripts(body: unknown): RemoteScript[] {
  * what precedes the last '/': brainCloud holds some scripts whose own name contains '/', and a
  * root-level script named "utilities/errors" is in no folder.
  */
-function folderOf(path: string, scriptName: string): string {
+function folderOf(path: string, ownName: string): string {
+  const scriptName = ownName.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
   if (path === scriptName) {
     return '';
   }

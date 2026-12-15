@@ -8,6 +8,7 @@ import {
   removeBranchScript,
   upsertBranchScript,
   type BcSyncLocal,
+  type RejectedZipScript,
   type ScriptStatus,
   type ZipScript,
   misnamedScriptLabel,
@@ -102,11 +103,22 @@ interface SyncPlan {
    */
   shadowing: string[];
   /**
-   * Paths whose base record is for a script named with '/': an earlier helper could record that
-   * script's id and version for the script whose path it is named with. The plan compares those paths
-   * with no base, and pull, push and sync drop the record before they record anything.
+   * Paths whose base record is for a script named with '/' that brainCloud still lists, beside the
+   * script it lists at the path (an earlier helper could record the copy's id and version for that
+   * script), and whose local file is there and changed since. The plan compares those paths with no base, and pull,
+   * push and sync drop the record before they record anything: the copy's version is no merge base.
+   *
+   * Any other record whose id is not the listed script's (one deleted and made again, or a copy since
+   * renamed or deleted) is kept, but its version is never taken to be the listed script's: an
+   * unchanged file is pulled, and a changed one merges against the recorded script's version.
    */
-  misnamedBase: Set<string>;
+  foreignBase: Set<string>;
+  /**
+   * Local files at the path of a script named with '/' that brainCloud lists no other script at. Each is
+   * rejected rather than pushed as a new script, and keeps its record, until that script is renamed or
+   * deleted.
+   */
+  held: Set<string>;
 }
 
 async function planSync(
@@ -136,12 +148,35 @@ async function planSync(
   // Base records need no folder lowercasing: one is only ever written for a path brainCloud listed,
   // and brainCloud's folder names are lowercase (see byPathRemote).
   const remoteScripts = await listRemoteScripts(ticket, options);
+  const listed = byPathRemote(remoteScripts);
   const misnamedIds = new Set(remoteScripts.filter(hasSlashInName).map((s) => s.scriptId));
+  // A script named with '/' at a path no other script is listed at: a local file there is its, and
+  // pushing it would make a new script of it.
+  const orphanCopies = new Map<string, RemoteScript>();
+  for (const script of remoteScripts.filter(hasSlashInName)) {
+    const key = normalizeLogicalPath(script.path);
+    if (!listed.has(key)) {
+      orphanCopies.set(key, script);
+    }
+  }
   const base: BranchScripts = {};
-  const misnamedBase = new Set<string>();
+  const foreignBase = new Set<string>();
+  const forcedPull = new Set<string>();
   for (const [path, record] of Object.entries((await readLocalState(rootDir))[branch]?.scripts ?? {})) {
-    if (record.scriptId && misnamedIds.has(record.scriptId)) {
-      misnamedBase.add(path);
+    const key = normalizeLogicalPath(path);
+    if (orphanCopies.has(key) && local[path]) {
+      continue; // kept in .bcsync.local, out of the plan: the file there is held (below)
+    }
+    const listedId = listed.get(key)?.scriptId;
+    if (record.scriptId && listedId && listedId !== record.scriptId) {
+      const changed = local[path] !== undefined && local[path].hash !== record.sha256;
+      if (misnamedIds.has(record.scriptId) && changed) {
+        foreignBase.add(path);
+      } else {
+        // never up to date by version: an unchanged file is pulled, a changed or deleted one is a conflict
+        base[path] = { ...record, version: FOREIGN_BASE_VERSION };
+        forcedPull.add(path);
+      }
     } else {
       base[path] = record;
     }
@@ -153,10 +188,25 @@ async function planSync(
     if (files) {
       return { path: status.path, action: 'rejected' as const, reason: ambiguousReason(files) };
     }
-    return misnamedBase.has(status.path)
-      ? { ...status, reason: `${status.reason} (its sync record was for a brainCloud script named with '/', so it is compared afresh)` }
-      : status;
+    const copy = local[status.path] ? orphanCopies.get(normalizeLogicalPath(status.path)) : undefined;
+    if (copy) {
+      const label = misnamedScriptLabel(copy.folderPath, copy.scriptName);
+      return {
+        path: status.path,
+        action: 'rejected' as const,
+        reason:
+          `this is the path of the brainCloud script ${label}, whose own name contains '/' and which is not ` +
+          'synced, so this file is not pushed. Rename or delete that script.',
+      };
+    }
+    if (foreignBase.has(status.path) || forcedPull.has(status.path)) {
+      return { ...status, reason: `${status.reason} (its sync record was for another brainCloud script)` };
+    }
+    return status;
   });
+  const held = new Set(
+    statuses.filter((s) => s.action === 'rejected' && orphanCopies.has(normalizeLogicalPath(s.path))).map((s) => s.path)
+  );
   for (const [path, files] of ambiguous) {
     // an ambiguous path with no base or remote record is not in classifyScripts' union
     if (!statuses.some((s) => s.path === path)) {
@@ -171,11 +221,15 @@ async function planSync(
     ambiguous: new Set(ambiguous.keys()),
     remoteMeta: byPathRemote(remoteScripts),
     shadowing: misnamed.filter((m) => m.shadows).map((m) => m.status.path),
-    misnamedBase,
+    foreignBase,
+    held,
   };
 }
 
 type BranchScripts = NonNullable<BcSyncLocal[string]>['scripts'];
+
+/** A version no listed script has, so a record kept for another script never reads as up to date. */
+const FOREIGN_BASE_VERSION = -1;
 
 /**
  * A brainCloud script whose own name contains '/': one at the root named "utilities/errors", say.
@@ -210,9 +264,9 @@ function hasSlashInName(script: RemoteScript): boolean {
   return scriptNameHasSlash(script.scriptName);
 }
 
-/** Drop the base records the plan found to be for a script named with '/' (see SyncPlan.misnamedBase). */
-function dropMisnamedBaseRecords(local: BcSyncLocal, branch: string, plan: SyncPlan): void {
-  for (const path of plan.misnamedBase) {
+/** Drop the base records the plan found to be for another script (see SyncPlan.foreignBase). */
+function dropForeignBaseRecords(local: BcSyncLocal, branch: string, plan: SyncPlan): void {
+  for (const path of plan.foreignBase) {
     removeBranchScript(local, branch, path);
   }
 }
@@ -243,7 +297,7 @@ export async function pull(
   );
 
   const local = await readLocalState(rootDir);
-  dropMisnamedBaseRecords(local, branch, syncPlan);
+  dropForeignBaseRecords(local, branch, syncPlan);
   const pulled: string[] = [];
   const deleted: string[] = [];
   // How a skipped path is reported when the plan's own status would hide why it was not written.
@@ -261,7 +315,7 @@ export async function pull(
       if (!script) {
         // listed but absent from the export (or there under an unsafe path) — never write a blank
         const status = plan.find((p) => p.path === path)!;
-        reported.set(path, { ...status, reason: notInExportReason(syncPlan) });
+        reported.set(path, { ...status, reason: notInExportReason(syncPlan, exported.rejected) });
         missingFromExport.push(path);
         continue;
       }
@@ -307,9 +361,9 @@ export async function push(
   await recordBranchMapping(rootDir, branch, ticket);
   const toPush = plan.filter((p) => p.action === 'push' || p.action === 'push-new').map((p) => p.path);
   if (toPush.length === 0) {
-    if (hasStaleBaseRecords(syncPlan) || syncPlan.misnamedBase.size > 0) {
+    if (hasStaleBaseRecords(syncPlan) || syncPlan.foreignBase.size > 0) {
       const local = await readLocalState(rootDir);
-      dropMisnamedBaseRecords(local, branch, syncPlan);
+      dropForeignBaseRecords(local, branch, syncPlan);
       dropStaleBaseRecords(local, branch, syncPlan);
       await writeLocalState(rootDir, local);
     }
@@ -323,7 +377,7 @@ export async function push(
   // Versions change after import — re-list to capture the new base.
   const remoteMeta = byPathRemote(await listRemoteScripts(ticket, options));
   const local = await readLocalState(rootDir);
-  dropMisnamedBaseRecords(local, branch, syncPlan);
+  dropForeignBaseRecords(local, branch, syncPlan);
   const pushed: string[] = [];
   for (const path of toPush) {
     const script = tree.get(path);
@@ -395,7 +449,7 @@ export async function sync(
   const remoteMeta = syncPlan.remoteMeta;
   const localTree = syncPlan.localTree;
   const local = await readLocalState(rootDir);
-  dropMisnamedBaseRecords(local, branch, syncPlan);
+  dropForeignBaseRecords(local, branch, syncPlan);
   const baseScripts = local[branch]?.scripts ?? {};
 
   // Remote bodies are only needed for pulls and conflict merges — fetch the export zip once.
@@ -429,8 +483,9 @@ export async function sync(
 
       case 'rejected':
         // An unsafe path is never synced, so drop any base record an earlier helper left for it. An
-        // ambiguous one keeps its record, so it syncs as before once the extra files are removed.
-        if (!syncPlan.ambiguous.has(path)) {
+        // ambiguous one keeps its record, so it syncs as before once the extra files are removed, and
+        // a held one keeps it until the script it is for is renamed or deleted.
+        if (!syncPlan.ambiguous.has(path) && !syncPlan.held.has(path)) {
           removeBranchScript(local, branch, path);
         }
         result.rejected.push(path);
@@ -486,14 +541,26 @@ export async function sync(
           break;
         }
         // delete/modify conflict (one side gone) — can't auto-merge; leave for the developer.
-        if (!localS || !remoteS || !meta || !baseRec) {
+        if (!localS || !remoteS || !meta) {
           result.conflicted.push(path);
           break;
         }
-        // Both sides changed to the same content → converged; settle base only.
-        if (normalizeBody(localS.body) === normalizeBody(remoteS.body)) {
+        // Both sides hold the same content → converged; settle base only. The version listing has no
+        // content hash, so this is also where a script new on both sides, or one whose sync record
+        // was dropped, turns out to be the same on both: with no base to tell which side changed its
+        // settings, those must match too.
+        const same = baseRec
+          ? normalizeBody(localS.body) === normalizeBody(remoteS.body)
+          : computeSyncHash({ body: localS.body, metadata: localS.metadata ?? {} }) ===
+            computeSyncHash({ body: remoteS.body, metadata: remoteS.metadata ?? {} });
+        if (same) {
           result.converged.push(path);
           settled.add(path);
+          break;
+        }
+        // No base to merge against: leave for the developer.
+        if (!baseRec) {
+          result.conflicted.push(path);
           break;
         }
         const baseContent = await getScriptVersionContent(
@@ -581,14 +648,17 @@ const NOT_IN_EXPORT_REASON =
 /**
  * Why a listed script was not written. A brainCloud server from before the fix stops its export at a
  * script named with another script's path, leaving out the script it names and every script after it
- * (the export is still a valid zip), so when the app has one, say which.
+ * (the export is still a valid zip). A fixed server leaves that script out instead, so only when this
+ * export holds one does the reason name it.
  */
-function notInExportReason(plan: SyncPlan): string {
-  if (plan.shadowing.length === 0) {
+function notInExportReason(plan: SyncPlan, exportRejected: RejectedZipScript[]): string {
+  const inExport = new Set(exportRejected.filter((r) => r.kind === 'misnamed').map((r) => r.path));
+  const stoppedAt = plan.shadowing.filter((label) => inExport.has(label));
+  if (stoppedAt.length === 0) {
     return NOT_IN_EXPORT_REASON;
   }
   return (
-    `${NOT_IN_EXPORT_REASON}. brainCloud's export of this app can stop short at ${plan.shadowing.join(', ')}, ` +
+    `${NOT_IN_EXPORT_REASON}. brainCloud's export of this app can stop short at ${stoppedAt.join(', ')}, ` +
     'a script named with the path of another script: rename or delete it, then pull again'
   );
 }
@@ -611,15 +681,16 @@ function hasStaleBaseRecords(plan: SyncPlan): boolean {
 }
 
 function isStaleBaseRecord(p: ScriptStatus, plan: SyncPlan): boolean {
-  return p.action === 'clear-base' || (p.action === 'rejected' && !plan.ambiguous.has(p.path));
+  return p.action === 'clear-base' || (p.action === 'rejected' && !plan.ambiguous.has(p.path) && !plan.held.has(p.path));
 }
 
 /**
- * Statuses for the export's unsafe paths that the plan does not already report as rejected: the
- * export can carry an unsafe path for a script its version listing gives a safe one.
+ * Statuses for the scripts the export rejected that the plan does not already report: the export can
+ * carry an unsafe path for a script its version listing gives a safe one, and a script whose own name
+ * contains '/' is labelled alike in both, so it is reported once.
  */
 function exportRejectedStatuses(
-  rejected: { path: string; reason: string }[],
+  rejected: RejectedZipScript[],
   plan: ScriptStatus[]
 ): ScriptStatus[] {
   // skip paths the plan already rejects, and report each path once even if several entries give it
@@ -629,7 +700,7 @@ function exportRejectedStatuses(
     .map((r) => ({
       path: r.path,
       action: 'rejected' as const,
-      reason: r.path.includes('"')
+      reason: r.kind === 'misnamed'
         ? `${r.reason} in brainCloud's export, so it is skipped. Rename or delete the script.`
         : `${r.reason} in brainCloud's export, so it is not a safe local file path and is skipped`,
     }));
