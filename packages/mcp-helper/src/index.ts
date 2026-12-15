@@ -25,5 +25,13 @@ export {
   type ImportMode,
   type RemoteScript,
 } from './http.js';
-export { readScriptTree, writeScript, writeScriptTree, deleteScript } from './fs-tree.js';
+export {
+  readLocalTree,
+  readScriptTree,
+  writeScript,
+  writeScriptTree,
+  deleteScript,
+  type LocalScript,
+  type LocalTree,
+} from './fs-tree.js';
 export { readConfig, writeConfig, readLocalState, writeLocalState, currentBranch } from './state.js';
