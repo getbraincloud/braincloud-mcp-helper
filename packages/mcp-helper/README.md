@@ -15,7 +15,7 @@ the Node filesystem + MCP shell around it.
 
 | Tool | Ticket | What it does |
 |------|--------|--------------|
-| `status` | read | Dry-run: classify every script (in-sync / pull / push / conflict / new / delete). No writes. |
+| `status` | read | Dry-run: classify every script (in-sync / pull / push / conflict / new / delete / rejected). No writes. |
 | `pull` | read | Apply brainCloud → local for non-conflicting changes. Local deletes only with `allowDeletes`. |
 | `push` | write | Apply local → brainCloud for non-conflicting changes via one bulk import (`addAndUpdateOnly`). |
 | `sync` | write | Full two-way sync: pull + push + **3-way merge** for scripts changed on both sides (merge base recovered from brainCloud version history). Clean merges are applied + pushed; real conflicts get git-style `<<<<<<<` markers written locally and reported in `conflicted`. Deletes both ways only with `allowDeletes`. |
