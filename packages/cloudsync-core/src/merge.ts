@@ -26,8 +26,10 @@ export interface Merge3Result {
  * and whitespace at the end of each body, so cosmetic differences don't manufacture conflicts. That
  * matters because the three bodies come from different places: a parsed .ccjs body has its trailing
  * blank lines stripped, while a version fetched from brainCloud's history keeps its final newline,
- * which diff3 would otherwise read as both sides deleting the last line. The merged text has no
- * trailing blank lines, as a parsed body hasn't.
+ * which diff3 would otherwise read as both sides deleting the last line. The merged text ends with
+ * no trailing whitespace: the same trim `parseCcjs` and `buildCcjs` apply to a body and
+ * `computeSyncHash` ignores, so a merge result written back through `buildCcjs` loses nothing it
+ * would have kept.
  */
 export function merge3(
   local: string,
