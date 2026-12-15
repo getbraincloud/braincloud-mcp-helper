@@ -801,6 +801,14 @@ describe('a script deleted on both sides', () => {
     expect((await syncStatus(root, TICKET, BRANCH, { fetch: builder.fetch })).map((p) => p.path)).toEqual(['kept']);
   });
 
+  it('status reports it as clear-base', async () => {
+    const builder = await deletedOnBothSides();
+    expect(await syncStatus(root, TICKET, BRANCH, { fetch: builder.fetch })).toEqual([
+      { path: 'gone', action: 'clear-base', reason: expect.any(String) },
+      { path: 'kept', action: 'in-sync', reason: expect.any(String) },
+    ]);
+  });
+
   it('pull clears its base record', async () => {
     const builder = await deletedOnBothSides();
     await pull(root, TICKET, BRANCH, { fetch: builder.fetch, now: NOW });
