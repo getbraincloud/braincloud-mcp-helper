@@ -62,7 +62,13 @@ A path that is not a safe local file path is classified `rejected` whatever its 
 report them). That is a path with an empty segment, a segment made only of dots
 and spaces (`.`, `..`), a backslash, a colon or a NUL; `unsafePathReason` is the definitive
 rule. It applies to local files too. A host must never write or delete a file for a rejected
-path. The helper's pull, push and sync also drop the helper's base record for one (its `scripts` entry in `.bcsync.local`).
+path. The helper's pull, push and sync also drop an unsafe path's base record (its `scripts` entry
+in `.bcsync.local`), which an earlier helper may have left.
+
+`expandExportZip` also drops a script whose own name contains '/' (brainCloud holds a few, e.g. a
+root-level script named `utilities/errors` beside `errors` in the folder `utilities`), and
+`readExportZip` returns it under its folder and quoted name (`"utilities/errors"`, `a/"b/c"`). Each
+rejected entry has a `kind`: `unsafe` or `misnamed`.
 
 Cheap diff: remote-changed = `remote.version !== base.version`; local-changed =
 `local.hash !== base.sha256`. Remote content is only needed to distinguish `conflict` from
