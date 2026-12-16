@@ -1070,8 +1070,53 @@ describe('brainCloud scripts whose own name contains "/"', () => {
     expect(patched[0]).toContain('line3_remote();');
   });
 
-  it('leaves an edited file as a conflict when brainCloud no longer has the recorded version, and syncs the rest', async () => {
-    // an import made the script again with a new id and moved the old id's history to it
+  it('merges against the recorded version under the listed id when an import moved the history there', async () => {
+    // an import made the script again with a new id and moved the old id's history to it, version numbers kept
+    const base = 'line1();\nline2();\nline3();\n';
+    const listing = [{ scriptId: 'new', scriptName: 'errors', scriptFullPath: 'utilities/errors', version: 2 }];
+    const patched: string[] = [];
+    const fetchFn: FetchLike = async (url, init) => {
+      if (url.includes('/script?versionOnly')) {
+        return new Response(JSON.stringify({ scripts: listing }), { status: 200 });
+      }
+      if (url.includes('/script?export')) {
+        return new Response(
+          zipSync({ 'utilities/errors.ccjs': entry('errors', 'line1();\nline2();\nline3_remote();\n', 2) }),
+          { status: 200 }
+        );
+      }
+      if (url.endsWith('/script/old/version/1')) {
+        return new Response("Version 1 of script 'old' was not found.", { status: 404 });
+      }
+      if (url.endsWith('/script/new/version/1')) {
+        return new Response(JSON.stringify({ response: { scriptVersion: { scriptName: 'errors', version: 1, content: base } } }), { status: 200 });
+      }
+      if (url.endsWith('/script/new') && init?.method === 'PATCH') {
+        patched.push(String(init.body));
+        return new Response(JSON.stringify({ response: {} }), { status: 200 });
+      }
+      throw new Error(`unexpected ${url}`);
+    };
+    await writeScript(root, { path: 'utilities/errors', body: base });
+    const [file] = await readScriptTree(root);
+    const state = await readLocalState(root);
+    getOrCreateBranchState(state, BRANCH).scripts['utilities/errors'] = {
+      scriptId: 'old', version: 1, sha256: computeSyncHash({ body: file!.body, metadata: file!.metadata ?? {} }),
+    };
+    await writeLocalState(root, state);
+    await writeScript(root, { path: 'utilities/errors', body: 'line1_local();\nline2();\nline3();\n' });
+
+    const result = await sync(root, TICKET, BRANCH, { fetch: fetchFn, now: NOW, confirmAppName: TICKET.appName });
+
+    expect(result.merged).toEqual(['utilities/errors']);
+    expect(result.conflicted).toEqual([]);
+    expect(patched).toHaveLength(1);
+    expect(patched[0]).toContain('line1_local();');
+    expect(patched[0]).toContain('line3_remote();');
+  });
+
+  it('leaves an edited file as a conflict when brainCloud has the recorded version under neither id, and syncs the rest', async () => {
+    // neither the record's id nor the listed one has the recorded version
     const listing = [
       { scriptId: 'new', scriptName: 'errors', scriptFullPath: 'utilities/errors', version: 1 },
       { scriptId: 'h', scriptName: 'helper', scriptFullPath: 'helper', version: 2 },
@@ -1090,8 +1135,8 @@ describe('brainCloud scripts whose own name contains "/"', () => {
           { status: 200 }
         );
       }
-      if (url.endsWith('/script/old/version/1')) {
-        return new Response("Version 1 of script 'old' was not found.", { status: 404 });
+      if (url.endsWith('/script/old/version/1') || url.endsWith('/script/new/version/1')) {
+        return new Response('Version 1 was not found.', { status: 404 });
       }
       if (init?.method === 'PATCH') {
         patched.push(url);

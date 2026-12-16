@@ -27,6 +27,7 @@ import {
   updateRemoteScript,
   type HttpOptions,
   type RemoteScript,
+  type RemoteScriptContent,
   type SyncTicket,
 } from './http.js';
 import {
@@ -263,6 +264,29 @@ function misnamedScriptStatuses(scripts: RemoteScript[]): { status: ScriptStatus
 
 function hasSlashInName(script: RemoteScript): boolean {
   return scriptNameHasSlash(script.scriptName);
+}
+
+/**
+ * The recorded version a 3-way merge starts from: under the record's script id, or, when brainCloud no
+ * longer has it there (404), under the listed script's id if that differs. Null if neither has it.
+ */
+async function getMergeBase(
+  ticket: SyncTicket,
+  recordId: string,
+  listedId: string,
+  version: number,
+  options: SyncOptions
+): Promise<RemoteScriptContent | null> {
+  for (const scriptId of recordId === listedId ? [recordId] : [recordId, listedId]) {
+    try {
+      return await getScriptVersionContent(ticket, scriptId, version, options);
+    } catch (e) {
+      if (!(e instanceof BuilderApiError && e.status === 404)) {
+        throw e;
+      }
+    }
+  }
+  return null;
 }
 
 /** Drop the base records the plan found to be for another script (see SyncPlan.foreignBase). */
@@ -568,20 +592,14 @@ export async function sync(
           result.conflicted.push(path);
           break;
         }
-        // brainCloud can lose the recorded version: an import that brings in a script with a new id at
-        // the path of a deleted one moves the deleted script's history to the new id. With no base,
-        // leave it for the developer and go on, or every sync would stop here.
-        let baseContent;
-        try {
-          baseContent = await getScriptVersionContent(
-            ticket, baseRec.scriptId ?? meta.scriptId, baseRec.version, options
-          );
-        } catch (e) {
-          if (e instanceof BuilderApiError && e.status === 404) {
-            result.conflicted.push(path);
-            break;
-          }
-          throw e;
+        // An import that brings in a script with a new id at the path of a deleted one moves the deleted
+        // script's history to the new id, keeping its version numbers, so a version the record's id no
+        // longer has is looked for under the listed id. With no base either way, leave it for the
+        // developer and go on, or every sync would stop here.
+        const baseContent = await getMergeBase(ticket, baseRec.scriptId ?? meta.scriptId, meta.scriptId, baseRec.version, options);
+        if (!baseContent) {
+          result.conflicted.push(path);
+          break;
         }
         const m = merge3(localS.body, baseContent.body, remoteS.body, {
           local: 'local',
