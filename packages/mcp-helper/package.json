@@ -1,7 +1,7 @@
 {
   "name": "@braincloud/mcp-helper",
   "mcpName": "com.braincloudservers/braincloud-mcp-helper",
-  "version": "6.1.1",
+  "version": "6.1.2",
   "description": "Local stdio MCP server giving AI clients filesystem access for brainCloud cloud-code sync. Authenticates to brainCloud only via a short-lived ticket vended by the hosted braincloud-mcp.",
   "type": "module",
   "bin": {
@@ -32,7 +32,7 @@
     "prepublishOnly": "npm run clean && npm run build"
   },
   "dependencies": {
-    "@braincloud/cloudsync-core": "6.1.1",
+    "@braincloud/cloudsync-core": "6.1.2",
     "@modelcontextprotocol/sdk": "^1.12.0",
     "zod": "^3.23.8"
   },

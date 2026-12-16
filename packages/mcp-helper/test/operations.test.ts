@@ -3,7 +3,7 @@ import { promises as fs } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { zipSync, strToU8 } from 'fflate';
-import { buildCcjs, buildImportZip, expandExportZip, getOrCreateBranchState, type ZipScript } from '@braincloud/cloudsync-core';
+import { buildCcjs, buildImportZip, computeSyncHash, expandExportZip, getOrCreateBranchState, type ZipScript } from '@braincloud/cloudsync-core';
 import { writeScript, readScriptTree, deleteScript } from '../src/fs-tree';
 import { readConfig, readLocalState, writeConfig, writeLocalState } from '../src/state';
 import { syncStatus, pull, push, sync } from '../src/operations';
@@ -812,5 +812,665 @@ describe('a script deleted on both sides', () => {
     const result = await push(root, TICKET, BRANCH, { fetch: builder.fetch, now: NOW });
     expect(result.pushed).toEqual([]);
     expect((await readLocalState(root))[BRANCH]!.scripts.gone).toBeUndefined();
+  });
+});
+
+describe('brainCloud scripts whose own name contains "/"', () => {
+  // A root-level script named "utilities/errors" beside the real "errors" in the
+  // folder "utilities". Both list with the path utilities/errors; the copy is listed last, so a plan
+  // keyed by path would take its version.
+  const LISTING = [
+    { scriptId: 'real', scriptName: 'errors', scriptFullPath: 'utilities/errors', version: 2 },
+    { scriptId: 'sq', scriptName: 'postScore', scriptFullPath: 'streakquest/postScore', version: 1 },
+    { scriptId: 'copy', scriptName: 'utilities/errors', scriptFullPath: 'utilities/errors', version: 7 },
+  ];
+  const COPY = '"utilities/errors"';
+
+  // An entry as brainCloud exports it: named by full path; metadata with the own name, no folderPath.
+  const entry = (scriptName: string, body: string, version: number) =>
+    strToU8(buildCcjs(body, { scriptName, version }));
+  /** The export once the copy is left out of it. */
+  const fullExport = () =>
+    zipSync({
+      'utilities/errors.ccjs': entry('errors', 'real();', 2),
+      'streakquest/postScore.ccjs': entry('postScore', 'ps();', 1),
+    });
+  /** An older server's: the copy under the real script's entry name, and nothing after it. */
+  const truncatedExport = () => zipSync({ 'utilities/errors.ccjs': entry('utilities/errors', 'copy();', 7) });
+
+  const builder = (listing: object[], exportZip: () => Uint8Array): FetchLike => async (url) => {
+    if (url.includes('/script?versionOnly')) {
+      return new Response(JSON.stringify({ scripts: listing }), { status: 200 });
+    }
+    if (url.includes('/script?export')) {
+      return new Response(exportZip(), { status: 200 });
+    }
+    throw new Error(`unexpected ${url}`);
+  };
+
+  it('status reports the copy as rejected under its quoted name, and the real script on its own', async () => {
+    const plan = await syncStatus(root, TICKET, BRANCH, { fetch: builder(LISTING, fullExport) });
+
+    expect(plan.map((p) => [p.path, p.action])).toEqual([
+      [COPY, 'rejected'],
+      ['streakquest/postScore', 'pull-new'],
+      ['utilities/errors', 'pull-new'],
+    ]);
+    const reason = plan[0]!.reason;
+    expect(reason).toContain('Rename or delete the script.');
+    expect(reason).toContain('at the root');
+    expect(reason).toContain('Running "utilities/errors" runs the script errors in the folder utilities.');
+  });
+
+  it('pull writes the real script with its own id and version, and never the copy', async () => {
+    const result = await pull(root, TICKET, BRANCH, { fetch: builder(LISTING, fullExport), now: NOW });
+
+    expect(result.pulled.sort()).toEqual(['streakquest/postScore', 'utilities/errors']);
+    expect(result.skipped).toEqual([expect.objectContaining({ path: COPY, action: 'rejected' })]);
+    expect((await readScriptTree(root)).map((s) => [s.path, s.body.trim()])).toEqual([
+      ['streakquest/postScore', 'ps();'],
+      ['utilities/errors', 'real();'],
+    ]);
+    expect((await readLocalState(root))[BRANCH]!.scripts['utilities/errors']).toMatchObject({ scriptId: 'real', version: 2 });
+    // nothing changes on brainCloud, so the next status has the real script in sync: no version flip
+    const again = await syncStatus(root, TICKET, BRANCH, { fetch: builder(LISTING, fullExport) });
+    expect(again.find((p) => p.path === 'utilities/errors')!.action).toBe('in-sync');
+  });
+
+  it('pull says which script cuts an older server\'s export short', async () => {
+    const result = await pull(root, TICKET, BRANCH, { fetch: builder(LISTING, truncatedExport), now: NOW });
+
+    expect(result.pulled).toEqual([]);
+    expect(result.missingFromExport.sort()).toEqual(['streakquest/postScore', 'utilities/errors']);
+    const missing = result.skipped.find((p) => p.path === 'utilities/errors')!;
+    expect(missing.reason).toContain(`can stop short at ${COPY}`);
+    expect(missing.reason).toContain('rename or delete it');
+    // the copy was not written, under its own path or a doubled one
+    expect(await readScriptTree(root)).toEqual([]);
+  });
+
+  it('pull blames no copy for a script missing from an export the copy is not in', async () => {
+    // a fixed server leaves the copy out, so a script missing from its export is missing for another reason
+    const withoutPostScore = () => zipSync({ 'utilities/errors.ccjs': entry('errors', 'real();', 2) });
+    const result = await pull(root, TICKET, BRANCH, { fetch: builder(LISTING, withoutPostScore), now: NOW });
+
+    expect(result.missingFromExport).toEqual(['streakquest/postScore']);
+    const missing = result.skipped.find((p) => p.path === 'streakquest/postScore')!;
+    expect(missing.reason).not.toContain('stop short');
+  });
+
+  it('sync pulls the real script and lists the copy as rejected', async () => {
+    const result = await sync(root, TICKET, BRANCH, { fetch: builder(LISTING, fullExport), now: NOW });
+
+    expect(result.pulled.sort()).toEqual(['streakquest/postScore', 'utilities/errors']);
+    expect(result.rejected).toEqual([COPY]);
+    expect(result.missingFromExport).toEqual([]);
+  });
+
+  it('reports one with no namesake without naming another script, and writes nothing for it', async () => {
+    const listing = [{ scriptId: 'o', scriptName: 'nofolder/orphan', scriptFullPath: 'nofolder/orphan', version: 1 }];
+    const exportZip = () => zipSync({ 'nofolder/orphan.ccjs': entry('nofolder/orphan', 'orphan();', 1) });
+    const result = await pull(root, TICKET, BRANCH, { fetch: builder(listing, exportZip), now: NOW });
+
+    expect(result.pulled).toEqual([]);
+    expect(result.missingFromExport).toEqual([]);
+    expect(result.skipped).toEqual([
+      expect.objectContaining({ path: '"nofolder/orphan"', action: 'rejected', reason: expect.stringContaining('Rename or delete the script.') }),
+    ]);
+    expect(result.skipped[0]!.reason).not.toContain('Running');
+    expect(await readScriptTree(root)).toEqual([]);
+  });
+
+  it('sync does not merge against a base record an earlier helper took from the copy', async () => {
+    // An earlier helper kept the last listed script for a path, and could record the copy's id for
+    // utilities/errors. The real script's version now differs from it, and the local file changed.
+    await writeScript(root, { path: 'utilities/errors', body: 'edited();' });
+    const state = await readLocalState(root);
+    getOrCreateBranchState(state, BRANCH).scripts['utilities/errors'] = { scriptId: 'copy', version: 7, sha256: 'old' };
+    await writeLocalState(root, state);
+    // the fake serves no version history: fetching the copy's v7 as a merge base would throw
+    const result = await sync(root, TICKET, BRANCH, {
+      fetch: builder(LISTING, fullExport), now: NOW, confirmAppName: TICKET.appName,
+    });
+
+    expect(result.conflicted).toEqual(['utilities/errors']);
+    expect(result.merged).toEqual([]);
+    expect((await readScriptTree(root)).find((s) => s.path === 'utilities/errors')!.body.trim()).toBe('edited();');
+    // the copy's record is gone, so the conflict clears as any "new on both sides" one does
+    expect((await readLocalState(root))[BRANCH]!.scripts['utilities/errors']).toBeUndefined();
+    await deleteScript(root, 'utilities/errors');
+    const pulled = await pull(root, TICKET, BRANCH, { fetch: builder(LISTING, fullExport), now: NOW });
+    expect(pulled.pulled).toContain('utilities/errors');
+    expect((await readLocalState(root))[BRANCH]!.scripts['utilities/errors']).toMatchObject({ scriptId: 'real', version: 2 });
+  });
+
+  it('sync settles a file that already holds the real script, whose record an earlier helper took from the copy', async () => {
+    // An earlier helper pulled the real body from an export without the copy, but recorded the copy's
+    // id and version: the record is dropped, and the identical bodies converge on the real script.
+    await writeScript(root, { path: 'utilities/errors', body: 'real();' });
+    const state = await readLocalState(root);
+    getOrCreateBranchState(state, BRANCH).scripts['utilities/errors'] = { scriptId: 'copy', version: 7, sha256: 'old' };
+    await writeLocalState(root, state);
+
+    const result = await sync(root, TICKET, BRANCH, {
+      fetch: builder(LISTING, fullExport), now: NOW, confirmAppName: TICKET.appName,
+    });
+
+    expect(result.converged).toEqual(['utilities/errors']);
+    expect(result.conflicted).toEqual([]);
+    expect((await readLocalState(root))[BRANCH]!.scripts['utilities/errors']).toMatchObject({ scriptId: 'real', version: 2 });
+  });
+
+  it('pulls the real script over an unchanged file whose record an earlier helper took from the copy, once the copy is gone', async () => {
+    // the developer deleted the copy as told; the record still holds its id, at the real script's version
+    const listing = LISTING.filter((s) => s.scriptId !== 'copy').map((s) => (s.scriptId === 'real' ? { ...s, version: 7 } : s));
+    await writeScript(root, { path: 'utilities/errors', body: 'copy();' });
+    const [file] = await readScriptTree(root);
+    const state = await readLocalState(root);
+    getOrCreateBranchState(state, BRANCH).scripts['utilities/errors'] = {
+      scriptId: 'copy', version: 7, sha256: computeSyncHash({ body: file!.body, metadata: file!.metadata ?? {} }),
+    };
+    await writeLocalState(root, state);
+
+    const options = { fetch: builder(listing, fullExport), now: NOW, confirmAppName: TICKET.appName };
+    const plan = await syncStatus(root, TICKET, BRANCH, options);
+    // the real script is at the copy's version, but that version is not taken to be the real one's
+    expect(plan.find((p) => p.path === 'utilities/errors')).toMatchObject({
+      action: 'pull', reason: expect.stringContaining('its sync record was for another brainCloud script'),
+    });
+    expect((await pull(root, TICKET, BRANCH, options)).pulled).toContain('utilities/errors');
+    expect((await readScriptTree(root)).find((f) => f.path === 'utilities/errors')!.body.trim()).toBe('real();');
+    expect((await readLocalState(root))[BRANCH]!.scripts['utilities/errors']).toMatchObject({ scriptId: 'real', version: 7 });
+  });
+
+  it('holds a file whose record is for a copy with no namesake, rather than pushing it as a new script', async () => {
+    const listing = [{ scriptId: 'o', scriptName: 'nofolder/orphan', scriptFullPath: 'nofolder/orphan', version: 3 }];
+    const orphanExport = () => zipSync({ 'nofolder/orphan.ccjs': entry('nofolder/orphan', 'orphan();', 3) });
+    await writeScript(root, { path: 'nofolder/orphan', body: 'orphan();' });
+    const state = await readLocalState(root);
+    getOrCreateBranchState(state, BRANCH).scripts['nofolder/orphan'] = { scriptId: 'o', version: 3, sha256: 'x' };
+    await writeLocalState(root, state);
+    const options = { fetch: builder(listing, orphanExport), now: NOW, confirmAppName: TICKET.appName };
+
+    const plan = await syncStatus(root, TICKET, BRANCH, options);
+    expect(plan.find((p) => p.path === 'nofolder/orphan')).toMatchObject({
+      action: 'rejected', reason: expect.stringContaining('this is the path of the brainCloud script "nofolder/orphan"'),
+    });
+    expect((await push(root, TICKET, BRANCH, options)).pushed).toEqual([]);
+    const synced = await sync(root, TICKET, BRANCH, options);
+    expect(synced.pushed).toEqual([]);
+    // the record is kept, so the file stays held on the next run
+    expect((await readLocalState(root))[BRANCH]!.scripts['nofolder/orphan']).toMatchObject({ scriptId: 'o' });
+  });
+
+  it('pulls a script deleted and made again over an unchanged file, as before', async () => {
+    // brainCloud lists a new id at the path; the file is as the record left it
+    const listing = [{ scriptId: 'new', scriptName: 'errors', scriptFullPath: 'utilities/errors', version: 1 }];
+    const recreated = () => zipSync({ 'utilities/errors.ccjs': entry('errors', 'recreated();', 1) });
+    await writeScript(root, { path: 'utilities/errors', body: 'old();' });
+    const [file] = await readScriptTree(root);
+    const state = await readLocalState(root);
+    getOrCreateBranchState(state, BRANCH).scripts['utilities/errors'] = {
+      scriptId: 'old', version: 1, sha256: computeSyncHash({ body: file!.body, metadata: file!.metadata ?? {} }),
+    };
+    await writeLocalState(root, state);
+    const options = { fetch: builder(listing, recreated), now: NOW, confirmAppName: TICKET.appName };
+
+    const result = await sync(root, TICKET, BRANCH, options);
+    expect(result.pulled).toEqual(['utilities/errors']);
+    expect(result.conflicted).toEqual([]);
+    expect((await readLocalState(root))[BRANCH]!.scripts['utilities/errors']).toMatchObject({ scriptId: 'new', version: 1 });
+  });
+
+  it('merges an edited file against the recorded version of a script deleted and made again, as before', async () => {
+    const base = 'line1();\nline2();\nline3();\n';
+    const listing = [{ scriptId: 'new', scriptName: 'errors', scriptFullPath: 'utilities/errors', version: 1 }];
+    const patched: string[] = [];
+    const fetchFn: FetchLike = async (url, init) => {
+      if (url.includes('/script?versionOnly')) {
+        return new Response(JSON.stringify({ scripts: listing }), { status: 200 });
+      }
+      if (url.includes('/script?export')) {
+        return new Response(
+          zipSync({ 'utilities/errors.ccjs': entry('errors', 'line1();\nline2();\nline3_remote();\n', 1) }),
+          { status: 200 }
+        );
+      }
+      if (url.endsWith('/script/old/version/1')) {
+        return new Response(JSON.stringify({ response: { scriptVersion: { scriptName: 'errors', version: 1, content: base } } }), { status: 200 });
+      }
+      if (url.endsWith('/script/new') && init?.method === 'PATCH') {
+        patched.push(String(init.body));
+        return new Response(JSON.stringify({ response: {} }), { status: 200 });
+      }
+      throw new Error(`unexpected ${url}`);
+    };
+    await writeScript(root, { path: 'utilities/errors', body: base });
+    const [file] = await readScriptTree(root);
+    const state = await readLocalState(root);
+    getOrCreateBranchState(state, BRANCH).scripts['utilities/errors'] = {
+      scriptId: 'old', version: 1, sha256: computeSyncHash({ body: file!.body, metadata: file!.metadata ?? {} }),
+    };
+    await writeLocalState(root, state);
+    await writeScript(root, { path: 'utilities/errors', body: 'line1_local();\nline2();\nline3();\n' });
+
+    const result = await sync(root, TICKET, BRANCH, { fetch: fetchFn, now: NOW, confirmAppName: TICKET.appName });
+
+    expect(result.merged).toEqual(['utilities/errors']);
+    expect(patched).toHaveLength(1);
+    expect(patched[0]).toContain('line1_local();');
+    expect(patched[0]).toContain('line3_remote();');
+  });
+
+  it('merges against the recorded version under the listed id when an import moved the history there', async () => {
+    // an import made the script again with a new id and moved the old id's history to it, version numbers kept
+    const base = 'line1();\nline2();\nline3();\n';
+    const listing = [{ scriptId: 'new', scriptName: 'errors', scriptFullPath: 'utilities/errors', version: 2 }];
+    const patched: string[] = [];
+    const fetchFn: FetchLike = async (url, init) => {
+      if (url.includes('/script?versionOnly')) {
+        return new Response(JSON.stringify({ scripts: listing }), { status: 200 });
+      }
+      if (url.includes('/script?export')) {
+        return new Response(
+          zipSync({ 'utilities/errors.ccjs': entry('errors', 'line1();\nline2();\nline3_remote();\n', 2) }),
+          { status: 200 }
+        );
+      }
+      if (url.endsWith('/script/old/version/1')) {
+        return new Response("Version 1 of script 'old' was not found.", { status: 404 });
+      }
+      if (url.endsWith('/script/new/version/1')) {
+        return new Response(JSON.stringify({ response: { scriptVersion: { scriptName: 'errors', version: 1, content: base } } }), { status: 200 });
+      }
+      if (url.endsWith('/script/new') && init?.method === 'PATCH') {
+        patched.push(String(init.body));
+        return new Response(JSON.stringify({ response: {} }), { status: 200 });
+      }
+      throw new Error(`unexpected ${url}`);
+    };
+    await writeScript(root, { path: 'utilities/errors', body: base });
+    const [file] = await readScriptTree(root);
+    const state = await readLocalState(root);
+    getOrCreateBranchState(state, BRANCH).scripts['utilities/errors'] = {
+      scriptId: 'old', version: 1, sha256: computeSyncHash({ body: file!.body, metadata: file!.metadata ?? {} }),
+    };
+    await writeLocalState(root, state);
+    await writeScript(root, { path: 'utilities/errors', body: 'line1_local();\nline2();\nline3();\n' });
+
+    const result = await sync(root, TICKET, BRANCH, { fetch: fetchFn, now: NOW, confirmAppName: TICKET.appName });
+
+    expect(result.merged).toEqual(['utilities/errors']);
+    expect(result.conflicted).toEqual([]);
+    expect(patched).toHaveLength(1);
+    expect(patched[0]).toContain('line1_local();');
+    expect(patched[0]).toContain('line3_remote();');
+  });
+
+  it('leaves an edited file as a conflict when brainCloud has the recorded version under neither id, and syncs the rest', async () => {
+    // neither the record's id nor the listed one has the recorded version
+    const listing = [
+      { scriptId: 'new', scriptName: 'errors', scriptFullPath: 'utilities/errors', version: 1 },
+      { scriptId: 'h', scriptName: 'helper', scriptFullPath: 'helper', version: 2 },
+    ];
+    const patched: string[] = [];
+    const fetchFn: FetchLike = async (url, init) => {
+      if (url.includes('/script?versionOnly')) {
+        return new Response(JSON.stringify({ scripts: listing }), { status: 200 });
+      }
+      if (url.includes('/script?export')) {
+        return new Response(
+          zipSync({
+            'utilities/errors.ccjs': entry('errors', 'line1();\nline2();\nline3_remote();\n', 1),
+            'helper.ccjs': entry('helper', 'helper_v2();', 2),
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.endsWith('/script/old/version/1') || url.endsWith('/script/new/version/1')) {
+        return new Response('Version 1 was not found.', { status: 404 });
+      }
+      if (init?.method === 'PATCH') {
+        patched.push(url);
+        return new Response(JSON.stringify({ response: {} }), { status: 200 });
+      }
+      throw new Error(`unexpected ${url}`);
+    };
+    await writeScript(root, { path: 'utilities/errors', body: 'line1();\nline2();\nline3();\n' });
+    await writeScript(root, { path: 'helper', body: 'helper_v1();' });
+    const files = await readScriptTree(root);
+    const hashOf = (path: string) => {
+      const f = files.find((s) => s.path === path)!;
+      return computeSyncHash({ body: f.body, metadata: f.metadata ?? {} });
+    };
+    const state = await readLocalState(root);
+    const scripts = getOrCreateBranchState(state, BRANCH).scripts;
+    scripts['utilities/errors'] = { scriptId: 'old', version: 1, sha256: hashOf('utilities/errors') };
+    scripts['helper'] = { scriptId: 'h', version: 1, sha256: hashOf('helper') };
+    await writeLocalState(root, state);
+    const edited = 'line1_local();\nline2();\nline3();\n';
+    await writeScript(root, { path: 'utilities/errors', body: edited });
+
+    const result = await sync(root, TICKET, BRANCH, { fetch: fetchFn, now: NOW, confirmAppName: TICKET.appName });
+
+    expect(result.conflicted).toEqual(['utilities/errors']);
+    expect(result.merged).toEqual([]);
+    expect(result.pulled).toEqual(['helper']);
+    expect(patched).toEqual([]);
+    const after = await readScriptTree(root);
+    expect(after.find((s) => s.path === 'utilities/errors')!.body).toBe(edited.trimEnd());
+    expect(after.find((s) => s.path === 'helper')!.body).toContain('helper_v2();');
+    // the rest of the run is recorded; the conflicted file keeps its old record
+    const records = (await readLocalState(root))[BRANCH]!.scripts;
+    expect(records['helper']).toMatchObject({ scriptId: 'h', version: 2 });
+    expect(records['utilities/errors']).toMatchObject({ scriptId: 'old', version: 1 });
+  });
+
+  it('still stops on any other error fetching the recorded version', async () => {
+    const listing = [{ scriptId: 'new', scriptName: 'errors', scriptFullPath: 'utilities/errors', version: 1 }];
+    const fetchFn: FetchLike = async (url) => {
+      if (url.includes('/script?versionOnly')) {
+        return new Response(JSON.stringify({ scripts: listing }), { status: 200 });
+      }
+      if (url.includes('/script?export')) {
+        return new Response(zipSync({ 'utilities/errors.ccjs': entry('errors', 'remote();', 1) }), { status: 200 });
+      }
+      if (url.endsWith('/script/old/version/1')) {
+        return new Response('down', { status: 503 });
+      }
+      throw new Error(`unexpected ${url}`);
+    };
+    await writeScript(root, { path: 'utilities/errors', body: 'base();' });
+    const [file] = await readScriptTree(root);
+    const state = await readLocalState(root);
+    getOrCreateBranchState(state, BRANCH).scripts['utilities/errors'] = {
+      scriptId: 'old', version: 1, sha256: computeSyncHash({ body: file!.body, metadata: file!.metadata ?? {} }),
+    };
+    await writeLocalState(root, state);
+    await writeScript(root, { path: 'utilities/errors', body: 'local();' });
+
+    await expect(sync(root, TICKET, BRANCH, { fetch: fetchFn, now: NOW, confirmAppName: TICKET.appName }))
+      .rejects.toThrow(/503/);
+  });
+
+  describe('when only the listed id has the recorded version', () => {
+    const BASE = 'line1();\nline2();\nline3();\n';
+    const EDITED = 'line1_local();\nline2();\nline3();\n';
+    const SETTINGS = { clientCallable: true, s2sCallable: false, scriptTimeout: 10, description: 'errors', parms: '{}' };
+
+    /** brainCloud after an import gave the path's script a new id: the record's id 404s, the listed id has version 1. */
+    function movedHistory(opts: { liveVersion: number; liveBody: string; settings: Record<string, unknown>; versionOne: string }) {
+      const patched: string[] = [];
+      const imported: string[] = [];
+      const fetchFn: FetchLike = async (url, init) => {
+        if (url.includes('/script?versionOnly')) {
+          const listing = [{ scriptId: 'new', scriptName: 'errors', scriptFullPath: 'utilities/errors', version: opts.liveVersion }];
+          return new Response(JSON.stringify({ scripts: listing }), { status: 200 });
+        }
+        if (url.includes('/script?export')) {
+          const ccjs = buildCcjs(opts.liveBody, { scriptName: 'errors', folderPath: 'utilities', version: opts.liveVersion, ...opts.settings });
+          return new Response(zipSync({ 'utilities/errors.ccjs': strToU8(ccjs) }), { status: 200 });
+        }
+        if (url.endsWith('/script/old/version/1')) {
+          return new Response("Version 1 of script 'old' was not found.", { status: 404 });
+        }
+        if (url.endsWith('/script/new/version/1')) {
+          const scriptVersion = { scriptId: 'new', scriptName: 'errors', version: 1, content: opts.versionOne };
+          return new Response(JSON.stringify({ response: { scriptVersion } }), { status: 200 });
+        }
+        if (url.endsWith('/script/new') && init?.method === 'PATCH') {
+          patched.push(String(init.body));
+          return new Response(JSON.stringify({ response: {} }), { status: 200 });
+        }
+        if (init?.method === 'POST') {
+          imported.push(url);
+          return new Response(JSON.stringify({ response: {} }), { status: 200 });
+        }
+        throw new Error(`unexpected ${url}`);
+      };
+      return { fetchFn, patched, imported };
+    }
+
+    async function recordFor(sha256: string): Promise<void> {
+      const state = await readLocalState(root);
+      getOrCreateBranchState(state, BRANCH).scripts['utilities/errors'] = { scriptId: 'old', version: 1, sha256 };
+      await writeLocalState(root, state);
+    }
+
+    it('leaves the file as a conflict when the live script there is not the one the record was written for', async () => {
+      // the script the record was for left the path; another, unchanged since its own version 1, is there now
+      const other = 'other();\nunrelated();\n';
+      const { fetchFn, patched, imported } = movedHistory({ liveVersion: 1, liveBody: other, settings: SETTINGS, versionOne: other });
+      await writeScript(root, { path: 'utilities/errors', body: BASE, metadata: SETTINGS });
+      await recordFor(computeSyncHash({ body: BASE, metadata: SETTINGS }));
+      await writeScript(root, { path: 'utilities/errors', body: EDITED, metadata: SETTINGS });
+
+      const result = await sync(root, TICKET, BRANCH, { fetch: fetchFn, now: NOW, confirmAppName: TICKET.appName });
+
+      expect(result.conflicted).toEqual(['utilities/errors']);
+      expect(result.merged).toEqual([]);
+      expect(patched).toEqual([]);
+      expect(imported).toEqual([]);
+      const [after] = await readScriptTree(root);
+      expect(after!.body).toBe(EDITED.trimEnd());
+      expect((await readLocalState(root))[BRANCH]!.scripts['utilities/errors']).toMatchObject({ scriptId: 'old', version: 1 });
+    });
+
+    it('merges when the record was written by a pull and the live script is the recorded version', async () => {
+      // an import brought the same script in under a new id, unchanged, so version 1 is still live; the record
+      // holds brainCloud's settings, and the file's description has been changed since, as well as its body
+      const { fetchFn, patched } = movedHistory({ liveVersion: 1, liveBody: BASE, settings: SETTINGS, versionOne: BASE });
+      await recordFor(computeSyncHash({ body: BASE, metadata: SETTINGS }));
+      await writeScript(root, { path: 'utilities/errors', body: EDITED, metadata: { ...SETTINGS, description: 'changed here' } });
+
+      const result = await sync(root, TICKET, BRANCH, { fetch: fetchFn, now: NOW, confirmAppName: TICKET.appName });
+
+      expect(result.conflicted).toEqual([]);
+      expect(result.merged).toEqual(['utilities/errors']);
+      expect(patched).toHaveLength(1);
+      expect(patched[0]).toContain('line1_local();');
+    });
+
+    it('merges when the record was written by a push of a file with fewer settings than brainCloud exports', async () => {
+      // the file was made locally with no settings and pushed: the record's hash has none, brainCloud's export has them all
+      const { fetchFn, patched } = movedHistory({ liveVersion: 1, liveBody: BASE, settings: SETTINGS, versionOne: BASE });
+      await writeScript(root, { path: 'utilities/errors', body: BASE });
+      const [file] = await readScriptTree(root);
+      expect(computeSyncHash({ body: BASE, metadata: SETTINGS })).not.toBe(computeSyncHash({ body: file!.body, metadata: file!.metadata ?? {} }));
+      await recordFor(computeSyncHash({ body: file!.body, metadata: file!.metadata ?? {} }));
+      await writeScript(root, { path: 'utilities/errors', body: EDITED });
+
+      const result = await sync(root, TICKET, BRANCH, { fetch: fetchFn, now: NOW, confirmAppName: TICKET.appName });
+
+      expect(result.conflicted).toEqual([]);
+      expect(result.merged).toEqual(['utilities/errors']);
+      expect(patched).toHaveLength(1);
+      expect(patched[0]).toContain('line1_local();');
+    });
+
+    it('merges when the recorded version is older than the live one and is the version the record was written for', async () => {
+      // the import changed the script's body and settings, so it is at version 2; the record was written by a
+      // pull, the file's settings are as pulled, and version 1 under the new id is the version synced
+      const remote = 'line1();\nline2();\nline3_remote();\n';
+      const { fetchFn, patched } = movedHistory({
+        liveVersion: 2, liveBody: remote, settings: { ...SETTINGS, description: 'changed on brainCloud' }, versionOne: BASE,
+      });
+      await recordFor(computeSyncHash({ body: BASE, metadata: SETTINGS }));
+      await writeScript(root, { path: 'utilities/errors', body: EDITED, metadata: SETTINGS });
+
+      const result = await sync(root, TICKET, BRANCH, { fetch: fetchFn, now: NOW, confirmAppName: TICKET.appName });
+
+      expect(result.conflicted).toEqual([]);
+      expect(result.merged).toEqual(['utilities/errors']);
+      expect(patched).toHaveLength(1);
+      expect(patched[0]).toContain('line1_local();');
+      expect(patched[0]).toContain('line3_remote();');
+    });
+
+    it('leaves the file as a conflict when another script took the path and its later version changed only settings', async () => {
+      // the script there now is unrelated; its version 2 changed only a setting, so its body is the same at
+      // versions 1 and 2, and a merge against its version 1 would come out clean and push the file over it
+      const other = 'other();\nunrelated();\n';
+      const { fetchFn, patched, imported } = movedHistory({
+        liveVersion: 2, liveBody: other, settings: { ...SETTINGS, scriptTimeout: 20 }, versionOne: other,
+      });
+      await recordFor(computeSyncHash({ body: BASE, metadata: SETTINGS }));
+      await writeScript(root, { path: 'utilities/errors', body: EDITED, metadata: SETTINGS });
+
+      const result = await sync(root, TICKET, BRANCH, { fetch: fetchFn, now: NOW, confirmAppName: TICKET.appName });
+
+      expect(result.conflicted).toEqual(['utilities/errors']);
+      expect(result.merged).toEqual([]);
+      expect(patched).toEqual([]);
+      expect(imported).toEqual([]);
+      const [after] = await readScriptTree(root);
+      expect(after!.body).toBe(EDITED.trimEnd());
+    });
+
+    it('leaves the file as a conflict when its record came from the file and its body and settings have both changed since', async () => {
+      // the file was pushed with no settings, brainCloud filled in its own, and the history then moved to a new
+      // id unchanged; the developer has since changed the body and a setting, so neither hash candidate matches
+      const { fetchFn, patched } = movedHistory({ liveVersion: 1, liveBody: BASE, settings: SETTINGS, versionOne: BASE });
+      await writeScript(root, { path: 'utilities/errors', body: BASE });
+      const [file] = await readScriptTree(root);
+      await recordFor(computeSyncHash({ body: file!.body, metadata: file!.metadata ?? {} }));
+      await writeScript(root, { path: 'utilities/errors', body: EDITED, metadata: { clientCallable: true } });
+
+      const result = await sync(root, TICKET, BRANCH, { fetch: fetchFn, now: NOW, confirmAppName: TICKET.appName });
+
+      expect(result.conflicted).toEqual(['utilities/errors']);
+      expect(patched).toEqual([]);
+      const [after] = await readScriptTree(root);
+      expect(after!.body).toBe(EDITED.trimEnd());
+      expect(after!.metadata).toMatchObject({ clientCallable: true });
+    });
+  });
+
+  it('reports a deleted file whose record an earlier helper took from the copy as a conflict, not a pull', async () => {
+    const state = await readLocalState(root);
+    getOrCreateBranchState(state, BRANCH).scripts['utilities/errors'] = { scriptId: 'copy', version: 7, sha256: 'old' };
+    await writeLocalState(root, state);
+
+    const plan = await syncStatus(root, TICKET, BRANCH, {
+      fetch: builder(LISTING, fullExport), now: NOW, confirmAppName: TICKET.appName,
+    });
+    expect(plan.find((p) => p.path === 'utilities/errors')!.action).toBe('conflict');
+  });
+
+  it('merges an edit of the real script cleanly against the copy\'s recorded version once the copy is deleted', async () => {
+    // An earlier helper wrote the real body but recorded the copy's id and version. With the copy gone,
+    // its version is the merge base: the copy-to-real changes are the same on both sides, so they
+    // apply once and the result is the real script with the local edit (an edit beside one of those
+    // changes gives conflict markers instead).
+    const real = 'line1();\nreal2();\nline3();\nline4();\nline5();\n';
+    const listing = [{ scriptId: 'real', scriptName: 'errors', scriptFullPath: 'utilities/errors', version: 2 }];
+    const patched: string[] = [];
+    const fetchFn: FetchLike = async (url, init) => {
+      if (url.includes('/script?versionOnly')) {
+        return new Response(JSON.stringify({ scripts: listing }), { status: 200 });
+      }
+      if (url.includes('/script?export')) {
+        return new Response(zipSync({ 'utilities/errors.ccjs': entry('errors', real, 2) }), { status: 200 });
+      }
+      if (url.endsWith('/script/copy/version/7')) {
+        const copy = 'line1();\ncopy2();\nline3();\nline4();\nline5();\n';
+        return new Response(JSON.stringify({ response: { scriptVersion: { scriptName: 'utilities/errors', version: 7, content: copy } } }), { status: 200 });
+      }
+      if (url.endsWith('/script/real') && init?.method === 'PATCH') {
+        patched.push(String(init.body));
+        return new Response(JSON.stringify({ response: {} }), { status: 200 });
+      }
+      throw new Error(`unexpected ${url}`);
+    };
+    await writeScript(root, { path: 'utilities/errors', body: 'line1();\nreal2();\nline3();\nline4();\nline5_local();\n' });
+    const state = await readLocalState(root);
+    getOrCreateBranchState(state, BRANCH).scripts['utilities/errors'] = { scriptId: 'copy', version: 7, sha256: 'old' };
+    await writeLocalState(root, state);
+
+    const result = await sync(root, TICKET, BRANCH, { fetch: fetchFn, now: NOW, confirmAppName: TICKET.appName });
+
+    expect(result.merged).toEqual(['utilities/errors']);
+    const body = JSON.parse(patched[0]!) as { content?: string; script?: string };
+    const content = body.content ?? body.script ?? patched[0]!;
+    expect(content).toContain('line5_local();');
+    expect(content).toContain('real2();');
+    expect(content).not.toContain('copy2();');
+  });
+
+  it('clears the record of a copy with no namesake when there is no file for it', async () => {
+    const listing = [{ scriptId: 'o', scriptName: 'nofolder/orphan', scriptFullPath: 'nofolder/orphan', version: 3 }];
+    const state = await readLocalState(root);
+    getOrCreateBranchState(state, BRANCH).scripts['nofolder/orphan'] = { scriptId: 'o', version: 3, sha256: 'x' };
+    await writeLocalState(root, state);
+
+    await sync(root, TICKET, BRANCH, { fetch: builder(listing, () => zipSync({})), now: NOW, confirmAppName: TICKET.appName });
+
+    expect((await readLocalState(root))[BRANCH]?.scripts['nofolder/orphan']).toBeUndefined();
+  });
+
+  it('holds a file at the path of a copy with no namesake even with no sync record', async () => {
+    // a fresh clone of a repo an earlier helper committed the copy's file to
+    const listing = [{ scriptId: 'o', scriptName: 'nofolder/orphan', scriptFullPath: 'nofolder/orphan', version: 3 }];
+    const orphanExport = () => zipSync({ 'nofolder/orphan.ccjs': entry('nofolder/orphan', 'orphan();', 3) });
+    await writeScript(root, { path: 'nofolder/orphan', body: 'orphan();' });
+    const options = { fetch: builder(listing, orphanExport), now: NOW };
+
+    expect((await syncStatus(root, TICKET, BRANCH, options)).find((p) => p.path === 'nofolder/orphan')).toMatchObject({
+      action: 'rejected',
+    });
+    expect((await push(root, TICKET, BRANCH, options)).pushed).toEqual([]);
+  });
+
+  it('sync does not settle a file with no record whose settings differ from brainCloud\'s', async () => {
+    await writeScript(root, { path: 'utilities/errors', body: 'real();', metadata: { clientCallable: false } });
+    const settingsExport = () =>
+      zipSync({
+        'utilities/errors.ccjs': strToU8(buildCcjs('real();', { scriptName: 'errors', version: 2, clientCallable: true })),
+        'streakquest/postScore.ccjs': entry('postScore', 'ps();', 1),
+      });
+
+    const result = await sync(root, TICKET, BRANCH, { fetch: builder(LISTING, settingsExport), now: NOW });
+
+    expect(result.converged).toEqual([]);
+    expect(result.conflicted).toEqual(['utilities/errors']);
+  });
+
+  it('never treats a file synced from the copy as in sync with the real script, even at the same version', async () => {
+    // An earlier helper wrote the copy's body and recorded the copy's id; the real script is at the
+    // copy's version too, so comparing versions alone would call the file in sync, and push an edit of
+    // it over the real script.
+    const listing = LISTING.map((s) => (s.scriptId === 'real' ? { ...s, version: 7 } : s));
+    await writeScript(root, { path: 'utilities/errors', body: 'copy();' });
+    const [file] = await readScriptTree(root);
+    const state = await readLocalState(root);
+    getOrCreateBranchState(state, BRANCH).scripts['utilities/errors'] = {
+      scriptId: 'copy', version: 7, sha256: computeSyncHash({ body: file!.body, metadata: file!.metadata ?? {} }),
+    };
+    await writeLocalState(root, state);
+    const options = { fetch: builder(listing, fullExport), now: NOW, confirmAppName: TICKET.appName };
+
+    const plan = await syncStatus(root, TICKET, BRANCH, options);
+    expect(plan.find((p) => p.path === 'utilities/errors')).toMatchObject({
+      action: 'pull', reason: expect.stringContaining('its sync record was for another brainCloud script'),
+    });
+    // edited, it is compared afresh: a conflict, never a push over the real script
+    await writeScript(root, { path: 'utilities/errors', body: 'copy(); edited();' });
+    expect((await syncStatus(root, TICKET, BRANCH, options)).find((p) => p.path === 'utilities/errors')!.action).toBe('conflict');
+    expect((await push(root, TICKET, BRANCH, options)).pushed).toEqual([]);
+  });
+
+  it('pull and sync report the copy once, when the export carries it too', async () => {
+    const pulled = await pull(root, TICKET, BRANCH, { fetch: builder(LISTING, truncatedExport), now: NOW });
+    expect(pulled.skipped.filter((p) => p.path === COPY)).toHaveLength(1);
+    const synced = await sync(root, TICKET, BRANCH, { fetch: builder(LISTING, truncatedExport), now: NOW });
+    expect(synced.rejected).toEqual([COPY]);
+  });
+
+  it('labels one inside a folder with the folder, then its quoted name', async () => {
+    const listing = [{ scriptId: 'd', scriptName: 'b/c', scriptFullPath: 'a/b/c', version: 1 }];
+    const plan = await syncStatus(root, TICKET, BRANCH, { fetch: builder(listing, fullExport) });
+    expect(plan).toEqual([
+      expect.objectContaining({ path: 'a/"b/c"', action: 'rejected', reason: expect.stringContaining('in the folder a') }),
+    ]);
   });
 });
