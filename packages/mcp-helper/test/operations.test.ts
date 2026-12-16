@@ -1070,6 +1070,92 @@ describe('brainCloud scripts whose own name contains "/"', () => {
     expect(patched[0]).toContain('line3_remote();');
   });
 
+  it('leaves an edited file as a conflict when brainCloud no longer has the recorded version, and syncs the rest', async () => {
+    // an import made the script again with a new id and moved the old id's history to it
+    const listing = [
+      { scriptId: 'new', scriptName: 'errors', scriptFullPath: 'utilities/errors', version: 1 },
+      { scriptId: 'h', scriptName: 'helper', scriptFullPath: 'helper', version: 2 },
+    ];
+    const patched: string[] = [];
+    const fetchFn: FetchLike = async (url, init) => {
+      if (url.includes('/script?versionOnly')) {
+        return new Response(JSON.stringify({ scripts: listing }), { status: 200 });
+      }
+      if (url.includes('/script?export')) {
+        return new Response(
+          zipSync({
+            'utilities/errors.ccjs': entry('errors', 'line1();\nline2();\nline3_remote();\n', 1),
+            'helper.ccjs': entry('helper', 'helper_v2();', 2),
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.endsWith('/script/old/version/1')) {
+        return new Response("Version 1 of script 'old' was not found.", { status: 404 });
+      }
+      if (init?.method === 'PATCH') {
+        patched.push(url);
+        return new Response(JSON.stringify({ response: {} }), { status: 200 });
+      }
+      throw new Error(`unexpected ${url}`);
+    };
+    await writeScript(root, { path: 'utilities/errors', body: 'line1();\nline2();\nline3();\n' });
+    await writeScript(root, { path: 'helper', body: 'helper_v1();' });
+    const files = await readScriptTree(root);
+    const hashOf = (path: string) => {
+      const f = files.find((s) => s.path === path)!;
+      return computeSyncHash({ body: f.body, metadata: f.metadata ?? {} });
+    };
+    const state = await readLocalState(root);
+    const scripts = getOrCreateBranchState(state, BRANCH).scripts;
+    scripts['utilities/errors'] = { scriptId: 'old', version: 1, sha256: hashOf('utilities/errors') };
+    scripts['helper'] = { scriptId: 'h', version: 1, sha256: hashOf('helper') };
+    await writeLocalState(root, state);
+    const edited = 'line1_local();\nline2();\nline3();\n';
+    await writeScript(root, { path: 'utilities/errors', body: edited });
+
+    const result = await sync(root, TICKET, BRANCH, { fetch: fetchFn, now: NOW, confirmAppName: TICKET.appName });
+
+    expect(result.conflicted).toEqual(['utilities/errors']);
+    expect(result.merged).toEqual([]);
+    expect(result.pulled).toEqual(['helper']);
+    expect(patched).toEqual([]);
+    const after = await readScriptTree(root);
+    expect(after.find((s) => s.path === 'utilities/errors')!.body).toBe(edited.trimEnd());
+    expect(after.find((s) => s.path === 'helper')!.body).toContain('helper_v2();');
+    // the rest of the run is recorded; the conflicted file keeps its old record
+    const records = (await readLocalState(root))[BRANCH]!.scripts;
+    expect(records['helper']).toMatchObject({ scriptId: 'h', version: 2 });
+    expect(records['utilities/errors']).toMatchObject({ scriptId: 'old', version: 1 });
+  });
+
+  it('still stops on any other error fetching the recorded version', async () => {
+    const listing = [{ scriptId: 'new', scriptName: 'errors', scriptFullPath: 'utilities/errors', version: 1 }];
+    const fetchFn: FetchLike = async (url) => {
+      if (url.includes('/script?versionOnly')) {
+        return new Response(JSON.stringify({ scripts: listing }), { status: 200 });
+      }
+      if (url.includes('/script?export')) {
+        return new Response(zipSync({ 'utilities/errors.ccjs': entry('errors', 'remote();', 1) }), { status: 200 });
+      }
+      if (url.endsWith('/script/old/version/1')) {
+        return new Response('down', { status: 503 });
+      }
+      throw new Error(`unexpected ${url}`);
+    };
+    await writeScript(root, { path: 'utilities/errors', body: 'base();' });
+    const [file] = await readScriptTree(root);
+    const state = await readLocalState(root);
+    getOrCreateBranchState(state, BRANCH).scripts['utilities/errors'] = {
+      scriptId: 'old', version: 1, sha256: computeSyncHash({ body: file!.body, metadata: file!.metadata ?? {} }),
+    };
+    await writeLocalState(root, state);
+    await writeScript(root, { path: 'utilities/errors', body: 'local();' });
+
+    await expect(sync(root, TICKET, BRANCH, { fetch: fetchFn, now: NOW, confirmAppName: TICKET.appName }))
+      .rejects.toThrow(/503/);
+  });
+
   it('reports a deleted file whose record an earlier helper took from the copy as a conflict, not a pull', async () => {
     const state = await readLocalState(root);
     getOrCreateBranchState(state, BRANCH).scripts['utilities/errors'] = { scriptId: 'copy', version: 7, sha256: 'old' };

@@ -69,6 +69,8 @@ export function createServer(): McpServer {
         'marks a brainCloud script whose own name contains "/", shown as its name in quotes (e.g. ' +
         '"utilities/errors" at the root): it can\'t be run by that name and is never synced, and its ' +
         'reason says to rename or delete it. ' +
+        'A local file with no sync record (e.g. in a fresh clone) shows as "conflict" even when it ' +
+        'matches brainCloud; sync settles it. ' +
         'Always safe — no writes. ' +
         'Use a "read" ticket from getSyncTicket.',
       inputSchema: {
@@ -101,7 +103,9 @@ export function createServer(): McpServer {
         'is never written; it is reported in "skipped" with action "rejected", as is a brainCloud ' +
         'script whose own name contains "/" (shown in quotes; its reason says to rename or delete it). ' +
         'A changed script missing from brainCloud\'s export is listed in "missingFromExport", and ' +
-        'stays in "skipped" with a reason saying so. Use a "read" ticket from getSyncTicket.',
+        'stays in "skipped" with a reason saying so. A local file with no sync record (e.g. in a fresh ' +
+        'clone) is a conflict even when it matches brainCloud, so it is skipped too; sync settles it. ' +
+        'Use a "read" ticket from getSyncTicket.',
       inputSchema: {
         rootDir: rootDirField,
         ticket: ticketSchema,
@@ -131,7 +135,9 @@ export function createServer(): McpServer {
         'Apply local → brainCloud for non-conflicting changes (push / push-new) via one bulk ' +
         'import (mode addAndUpdateOnly — never deletes). Conflicts and remote-only changes are left ' +
         'untouched and reported in "skipped". A path that is not a safe local file path is reported ' +
-        'in "skipped" with action "rejected" and its base record is dropped. Requires a "write" ' +
+        'in "skipped" with action "rejected" and its base record is dropped. A local file with no sync ' +
+        'record (e.g. in a fresh clone) is a conflict even when it matches brainCloud, so it is ' +
+        'skipped too; sync settles it. Requires a "write" ' +
         'ticket from getSyncTicket (the hosted MCP refuses a write ticket for a live-locked app).',
       inputSchema: {
         rootDir: rootDirField,
@@ -158,7 +164,10 @@ export function createServer(): McpServer {
         'non-conflicting local changes, and 3-way-merges scripts changed on BOTH sides (using ' +
         'brainCloud version history for the merge base). Cleanly-merged scripts are written locally ' +
         'and pushed; genuine conflicts get git-style <<<<<<< markers written into the file and are ' +
-        'reported in "conflicted" for you to resolve, then re-run sync. Deletions (delete-local / ' +
+        'reported in "conflicted" for you to resolve, then re-run sync. A script with nothing to merge ' +
+        'against (one side deleted, or brainCloud no longer has the recorded version) is also reported ' +
+        'in "conflicted", with the file left as it was. A local file with no sync record that matches ' +
+        'brainCloud is settled. Deletions (delete-local / ' +
         'delete-remote) are applied only when allowDeletes=true. A script whose path is not a safe ' +
         'local file path (e.g. a ".." folder) is never written or deleted; it is reported in ' +
         '"rejected", as is a brainCloud script whose own name contains "/" (shown in quotes; run status ' +

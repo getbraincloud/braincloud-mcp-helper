@@ -21,6 +21,7 @@ import {
   deleteRemoteScript,
   exportScriptsZip,
   getScriptVersionContent,
+  BuilderApiError,
   importScriptsZip,
   listRemoteScripts,
   updateRemoteScript,
@@ -410,7 +411,11 @@ export interface SyncResult {
   merged: string[];
   /** Both sides reached identical content independently; base updated, nothing transferred. */
   converged: string[];
-  /** Unresolved conflicts — a conflict-marked file was written locally for the developer. */
+  /**
+   * Unresolved conflicts, left for the developer. A conflict-marked file is written when both sides
+   * were merged line by line; when there was nothing to merge against (one side deleted, no sync
+   * record, or brainCloud no longer has the recorded version) the file is left as it was.
+   */
   conflicted: string[];
   deletedLocal: string[];
   deletedRemote: string[];
@@ -563,9 +568,21 @@ export async function sync(
           result.conflicted.push(path);
           break;
         }
-        const baseContent = await getScriptVersionContent(
-          ticket, baseRec.scriptId ?? meta.scriptId, baseRec.version, options
-        );
+        // brainCloud can lose the recorded version: an import that brings in a script with a new id at
+        // the path of a deleted one moves the deleted script's history to the new id. With no base,
+        // leave it for the developer and go on, or every sync would stop here.
+        let baseContent;
+        try {
+          baseContent = await getScriptVersionContent(
+            ticket, baseRec.scriptId ?? meta.scriptId, baseRec.version, options
+          );
+        } catch (e) {
+          if (e instanceof BuilderApiError && e.status === 404) {
+            result.conflicted.push(path);
+            break;
+          }
+          throw e;
+        }
         const m = merge3(localS.body, baseContent.body, remoteS.body, {
           local: 'local',
           remote: `brainCloud v${meta.version}`,

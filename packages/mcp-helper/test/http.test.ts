@@ -10,6 +10,7 @@ import {
   updateRemoteScript,
   deleteRemoteScript,
   parseScriptObject,
+  BuilderApiError,
   type SyncTicket,
 } from '../src/http';
 
@@ -179,5 +180,12 @@ describe('ticket expiry', () => {
   it('surfaces a non-2xx status as an error', async () => {
     const fetch = vi.fn(async () => new Response('nope', { status: 403 }));
     await expect(listRemoteScripts(TICKET, { fetch })).rejects.toThrow(/403/);
+  });
+
+  it('gives the error the response status, so a caller can tell a missing version apart', async () => {
+    const fetch = vi.fn(async () => new Response('not found', { status: 404 }));
+    const error = await getScriptVersionContent(TICKET, 's1', 3, { fetch }).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(BuilderApiError);
+    expect(error).toMatchObject({ status: 404, message: expect.stringContaining('→ 404') });
   });
 });

@@ -266,9 +266,17 @@ function assertNotExpired(ticket: SyncTicket): void {
   }
 }
 
+/** A Builder API request brainCloud answered with a non-2xx status. */
+export class BuilderApiError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
+    this.name = 'BuilderApiError';
+  }
+}
+
 async function readJson(res: Response, label: string): Promise<unknown> {
   if (!res.ok) {
-    throw new Error(`Builder API ${label} → ${res.status}: ${await safeText(res)}`);
+    throw new BuilderApiError(`Builder API ${label} → ${res.status}: ${await safeText(res)}`, res.status);
   }
   const text = await res.text();
   if (!text.trim()) {
