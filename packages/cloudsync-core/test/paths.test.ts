@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { isSafeLogicalPath, unsafePathReason } from '../src/index';
+import { isSafeLogicalPath, unsafePathReason, scriptNameHasSlash, misnamedScriptLabel } from '../src/index';
 
 describe('isSafeLogicalPath', () => {
   it('accepts ordinary and nested script paths, including names in use today', () => {
@@ -41,5 +41,21 @@ describe('isSafeLogicalPath', () => {
       expect(isSafeLogicalPath(p), JSON.stringify(p)).toBe(false);
       expect(unsafePathReason(p)).toEqual(expect.any(String));
     }
+  });
+});
+
+describe('scripts whose own name contains "/"', () => {
+  it('counts only a "/" inside the trimmed name', () => {
+    expect(scriptNameHasSlash('utilities/errors')).toBe(true);
+    expect(scriptNameHasSlash('a\\b')).toBe(true);
+    expect(scriptNameHasSlash('errors')).toBe(false);
+    expect(scriptNameHasSlash('errors/')).toBe(false);
+    expect(scriptNameHasSlash('/errors')).toBe(false);
+  });
+
+  it('labels one by its lowercased folder and its trimmed name in quotes', () => {
+    expect(misnamedScriptLabel('', 'utilities/errors')).toBe('"utilities/errors"');
+    expect(misnamedScriptLabel('/A/', '/x/y/')).toBe('a/"x/y"');
+    expect(misnamedScriptLabel('a', 'b\\c')).toBe('a/"b/c"');
   });
 });

@@ -232,11 +232,26 @@ export function parseRemoteScripts(body: unknown): RemoteScript[] {
     }
     const fullPath = typeof entry.scriptFullPath === 'string' ? entry.scriptFullPath : scriptName;
     const path = fullPath.replace(/^\/+|\/+$/g, '');
-    const lastSlash = path.lastIndexOf('/');
-    const folderPath = lastSlash === -1 ? '' : path.slice(0, lastSlash);
-    out.push({ scriptId, scriptName, folderPath, path, version });
+    out.push({ scriptId, scriptName, folderPath: folderOf(path, scriptName), path, version });
   }
   return out;
+}
+
+/**
+ * The folder part of a listed script's full path. It is what precedes the script's own name, not
+ * what precedes the last '/': brainCloud holds some scripts whose own name contains '/', and a
+ * root-level script named "utilities/errors" is in no folder.
+ */
+function folderOf(path: string, ownName: string): string {
+  const scriptName = ownName.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  if (path === scriptName) {
+    return '';
+  }
+  if (path.endsWith(`/${scriptName}`)) {
+    return path.slice(0, path.length - scriptName.length - 1);
+  }
+  const lastSlash = path.lastIndexOf('/');
+  return lastSlash === -1 ? '' : path.slice(0, lastSlash);
 }
 
 function assertNotExpired(ticket: SyncTicket): void {
@@ -251,9 +266,17 @@ function assertNotExpired(ticket: SyncTicket): void {
   }
 }
 
+/** A Builder API request brainCloud answered with a non-2xx status. */
+export class BuilderApiError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
+    this.name = 'BuilderApiError';
+  }
+}
+
 async function readJson(res: Response, label: string): Promise<unknown> {
   if (!res.ok) {
-    throw new Error(`Builder API ${label} → ${res.status}: ${await safeText(res)}`);
+    throw new BuilderApiError(`Builder API ${label} → ${res.status}: ${await safeText(res)}`, res.status);
   }
   const text = await res.text();
   if (!text.trim()) {

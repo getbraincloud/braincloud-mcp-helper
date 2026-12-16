@@ -10,6 +10,7 @@ import {
   updateRemoteScript,
   deleteRemoteScript,
   parseScriptObject,
+  BuilderApiError,
   type SyncTicket,
 } from '../src/http';
 
@@ -36,6 +37,24 @@ describe('parseRemoteScripts', () => {
     expect(parsed).toEqual([
       { scriptId: 'id1', scriptName: 'helper', folderPath: 'utils', path: 'utils/helper', version: 3 },
       { scriptId: 'id2', scriptName: 'root', folderPath: '', path: 'root', version: 1 },
+    ]);
+  });
+
+  it('takes the folder from what precedes the script\'s own name, which can contain "/"', () => {
+    const parsed = parseRemoteScripts({
+      scripts: [
+        { scriptId: 'c', scriptName: 'utilities/errors', scriptFullPath: 'utilities/errors', version: 1 },
+        { scriptId: 'd', scriptName: 'b/c', scriptFullPath: '/a/b/c', version: 1 },
+        { scriptId: 'r', scriptName: 'errors', scriptFullPath: 'utilities/errors', version: 1 },
+        // a "/" at either end of the name is trimmed, as it is from the path
+        { scriptId: 'e', scriptName: '/x/y/', scriptFullPath: '/x/y/', version: 1 },
+      ],
+    });
+    expect(parsed.map((s) => [s.path, s.folderPath])).toEqual([
+      ['utilities/errors', ''],
+      ['a/b/c', 'a'],
+      ['utilities/errors', 'utilities'],
+      ['x/y', ''],
     ]);
   });
 
@@ -161,5 +180,12 @@ describe('ticket expiry', () => {
   it('surfaces a non-2xx status as an error', async () => {
     const fetch = vi.fn(async () => new Response('nope', { status: 403 }));
     await expect(listRemoteScripts(TICKET, { fetch })).rejects.toThrow(/403/);
+  });
+
+  it('gives the error the response status, so a caller can tell a missing version apart', async () => {
+    const fetch = vi.fn(async () => new Response('not found', { status: 404 }));
+    const error = await getScriptVersionContent(TICKET, 's1', 3, { fetch }).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(BuilderApiError);
+    expect(error).toMatchObject({ status: 404, message: expect.stringContaining('→ 404') });
   });
 });
