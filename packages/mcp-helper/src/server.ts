@@ -165,7 +165,8 @@ export function createServer(): McpServer {
         'brainCloud version history for the merge base). Cleanly-merged scripts are written locally ' +
         'and pushed; genuine conflicts get git-style <<<<<<< markers written into the file and are ' +
         'reported in "conflicted" for you to resolve, then re-run sync. A script with nothing to merge ' +
-        'against (one side deleted, or brainCloud no longer has the recorded version) is also reported ' +
+        'against (one side deleted, brainCloud no longer has the recorded version, or the version found ' +
+        'under the script\'s new id can\'t be confirmed as the one it was synced from) is also reported ' +
         'in "conflicted", with the file left as it was. A local file with no sync record whose body and ' +
         'settings match brainCloud\'s is settled. Deletions (delete-local / ' +
         'delete-remote) are applied only when allowDeletes=true. A script whose path is not a safe ' +

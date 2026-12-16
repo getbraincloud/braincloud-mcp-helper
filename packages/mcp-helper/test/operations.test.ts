@@ -1201,6 +1201,159 @@ describe('brainCloud scripts whose own name contains "/"', () => {
       .rejects.toThrow(/503/);
   });
 
+  describe('when only the listed id has the recorded version', () => {
+    const BASE = 'line1();\nline2();\nline3();\n';
+    const EDITED = 'line1_local();\nline2();\nline3();\n';
+    const SETTINGS = { clientCallable: true, s2sCallable: false, scriptTimeout: 10, description: 'errors', parms: '{}' };
+
+    /** brainCloud after an import gave the path's script a new id: the record's id 404s, the listed id has version 1. */
+    function movedHistory(opts: { liveVersion: number; liveBody: string; settings: Record<string, unknown>; versionOne: string }) {
+      const patched: string[] = [];
+      const imported: string[] = [];
+      const fetchFn: FetchLike = async (url, init) => {
+        if (url.includes('/script?versionOnly')) {
+          const listing = [{ scriptId: 'new', scriptName: 'errors', scriptFullPath: 'utilities/errors', version: opts.liveVersion }];
+          return new Response(JSON.stringify({ scripts: listing }), { status: 200 });
+        }
+        if (url.includes('/script?export')) {
+          const ccjs = buildCcjs(opts.liveBody, { scriptName: 'errors', folderPath: 'utilities', version: opts.liveVersion, ...opts.settings });
+          return new Response(zipSync({ 'utilities/errors.ccjs': strToU8(ccjs) }), { status: 200 });
+        }
+        if (url.endsWith('/script/old/version/1')) {
+          return new Response("Version 1 of script 'old' was not found.", { status: 404 });
+        }
+        if (url.endsWith('/script/new/version/1')) {
+          const scriptVersion = { scriptId: 'new', scriptName: 'errors', version: 1, content: opts.versionOne };
+          return new Response(JSON.stringify({ response: { scriptVersion } }), { status: 200 });
+        }
+        if (url.endsWith('/script/new') && init?.method === 'PATCH') {
+          patched.push(String(init.body));
+          return new Response(JSON.stringify({ response: {} }), { status: 200 });
+        }
+        if (init?.method === 'POST') {
+          imported.push(url);
+          return new Response(JSON.stringify({ response: {} }), { status: 200 });
+        }
+        throw new Error(`unexpected ${url}`);
+      };
+      return { fetchFn, patched, imported };
+    }
+
+    async function recordFor(sha256: string): Promise<void> {
+      const state = await readLocalState(root);
+      getOrCreateBranchState(state, BRANCH).scripts['utilities/errors'] = { scriptId: 'old', version: 1, sha256 };
+      await writeLocalState(root, state);
+    }
+
+    it('leaves the file as a conflict when the live script there is not the one the record was written for', async () => {
+      // the script the record was for left the path; another, unchanged since its own version 1, is there now
+      const other = 'other();\nunrelated();\n';
+      const { fetchFn, patched, imported } = movedHistory({ liveVersion: 1, liveBody: other, settings: SETTINGS, versionOne: other });
+      await writeScript(root, { path: 'utilities/errors', body: BASE, metadata: SETTINGS });
+      await recordFor(computeSyncHash({ body: BASE, metadata: SETTINGS }));
+      await writeScript(root, { path: 'utilities/errors', body: EDITED, metadata: SETTINGS });
+
+      const result = await sync(root, TICKET, BRANCH, { fetch: fetchFn, now: NOW, confirmAppName: TICKET.appName });
+
+      expect(result.conflicted).toEqual(['utilities/errors']);
+      expect(result.merged).toEqual([]);
+      expect(patched).toEqual([]);
+      expect(imported).toEqual([]);
+      const [after] = await readScriptTree(root);
+      expect(after!.body).toBe(EDITED.trimEnd());
+      expect((await readLocalState(root))[BRANCH]!.scripts['utilities/errors']).toMatchObject({ scriptId: 'old', version: 1 });
+    });
+
+    it('merges when the record was written by a pull and the live script is the recorded version', async () => {
+      // an import brought the same script in under a new id, unchanged, so version 1 is still live; the record
+      // holds brainCloud's settings, and the file's description has been changed since, as well as its body
+      const { fetchFn, patched } = movedHistory({ liveVersion: 1, liveBody: BASE, settings: SETTINGS, versionOne: BASE });
+      await recordFor(computeSyncHash({ body: BASE, metadata: SETTINGS }));
+      await writeScript(root, { path: 'utilities/errors', body: EDITED, metadata: { ...SETTINGS, description: 'changed here' } });
+
+      const result = await sync(root, TICKET, BRANCH, { fetch: fetchFn, now: NOW, confirmAppName: TICKET.appName });
+
+      expect(result.conflicted).toEqual([]);
+      expect(result.merged).toEqual(['utilities/errors']);
+      expect(patched).toHaveLength(1);
+      expect(patched[0]).toContain('line1_local();');
+    });
+
+    it('merges when the record was written by a push of a file with fewer settings than brainCloud exports', async () => {
+      // the file was made locally with no settings and pushed: the record's hash has none, brainCloud's export has them all
+      const { fetchFn, patched } = movedHistory({ liveVersion: 1, liveBody: BASE, settings: SETTINGS, versionOne: BASE });
+      await writeScript(root, { path: 'utilities/errors', body: BASE });
+      const [file] = await readScriptTree(root);
+      expect(computeSyncHash({ body: BASE, metadata: SETTINGS })).not.toBe(computeSyncHash({ body: file!.body, metadata: file!.metadata ?? {} }));
+      await recordFor(computeSyncHash({ body: file!.body, metadata: file!.metadata ?? {} }));
+      await writeScript(root, { path: 'utilities/errors', body: EDITED });
+
+      const result = await sync(root, TICKET, BRANCH, { fetch: fetchFn, now: NOW, confirmAppName: TICKET.appName });
+
+      expect(result.conflicted).toEqual([]);
+      expect(result.merged).toEqual(['utilities/errors']);
+      expect(patched).toHaveLength(1);
+      expect(patched[0]).toContain('line1_local();');
+    });
+
+    it('merges when the recorded version is older than the live one and is the version the record was written for', async () => {
+      // the import changed the script's body and settings, so it is at version 2; the record was written by a
+      // pull, the file's settings are as pulled, and version 1 under the new id is the version synced
+      const remote = 'line1();\nline2();\nline3_remote();\n';
+      const { fetchFn, patched } = movedHistory({
+        liveVersion: 2, liveBody: remote, settings: { ...SETTINGS, description: 'changed on brainCloud' }, versionOne: BASE,
+      });
+      await recordFor(computeSyncHash({ body: BASE, metadata: SETTINGS }));
+      await writeScript(root, { path: 'utilities/errors', body: EDITED, metadata: SETTINGS });
+
+      const result = await sync(root, TICKET, BRANCH, { fetch: fetchFn, now: NOW, confirmAppName: TICKET.appName });
+
+      expect(result.conflicted).toEqual([]);
+      expect(result.merged).toEqual(['utilities/errors']);
+      expect(patched).toHaveLength(1);
+      expect(patched[0]).toContain('line1_local();');
+      expect(patched[0]).toContain('line3_remote();');
+    });
+
+    it('leaves the file as a conflict when another script took the path and its later version changed only settings', async () => {
+      // the script there now is unrelated; its version 2 changed only a setting, so its body is the same at
+      // versions 1 and 2, and a merge against its version 1 would come out clean and push the file over it
+      const other = 'other();\nunrelated();\n';
+      const { fetchFn, patched, imported } = movedHistory({
+        liveVersion: 2, liveBody: other, settings: { ...SETTINGS, scriptTimeout: 20 }, versionOne: other,
+      });
+      await recordFor(computeSyncHash({ body: BASE, metadata: SETTINGS }));
+      await writeScript(root, { path: 'utilities/errors', body: EDITED, metadata: SETTINGS });
+
+      const result = await sync(root, TICKET, BRANCH, { fetch: fetchFn, now: NOW, confirmAppName: TICKET.appName });
+
+      expect(result.conflicted).toEqual(['utilities/errors']);
+      expect(result.merged).toEqual([]);
+      expect(patched).toEqual([]);
+      expect(imported).toEqual([]);
+      const [after] = await readScriptTree(root);
+      expect(after!.body).toBe(EDITED.trimEnd());
+    });
+
+    it('leaves the file as a conflict when its record came from the file and its body and settings have both changed since', async () => {
+      // the file was pushed with no settings, brainCloud filled in its own, and the history then moved to a new
+      // id unchanged; the developer has since changed the body and a setting, so neither hash candidate matches
+      const { fetchFn, patched } = movedHistory({ liveVersion: 1, liveBody: BASE, settings: SETTINGS, versionOne: BASE });
+      await writeScript(root, { path: 'utilities/errors', body: BASE });
+      const [file] = await readScriptTree(root);
+      await recordFor(computeSyncHash({ body: file!.body, metadata: file!.metadata ?? {} }));
+      await writeScript(root, { path: 'utilities/errors', body: EDITED, metadata: { clientCallable: true } });
+
+      const result = await sync(root, TICKET, BRANCH, { fetch: fetchFn, now: NOW, confirmAppName: TICKET.appName });
+
+      expect(result.conflicted).toEqual(['utilities/errors']);
+      expect(patched).toEqual([]);
+      const [after] = await readScriptTree(root);
+      expect(after!.body).toBe(EDITED.trimEnd());
+      expect(after!.metadata).toMatchObject({ clientCallable: true });
+    });
+  });
+
   it('reports a deleted file whose record an earlier helper took from the copy as a conflict, not a pull', async () => {
     const state = await readLocalState(root);
     getOrCreateBranchState(state, BRANCH).scripts['utilities/errors'] = { scriptId: 'copy', version: 7, sha256: 'old' };

@@ -268,7 +268,8 @@ function hasSlashInName(script: RemoteScript): boolean {
 
 /**
  * The recorded version a 3-way merge starts from: under the record's script id, or, when brainCloud no
- * longer has it there (404), under the listed script's id if that differs. Null if neither has it.
+ * longer has it there (404), under the listed script's id if that differs (underListedId). Null if
+ * neither has it.
  */
 async function getMergeBase(
   ticket: SyncTicket,
@@ -276,10 +277,10 @@ async function getMergeBase(
   listedId: string,
   version: number,
   options: SyncOptions
-): Promise<RemoteScriptContent | null> {
+): Promise<{ content: RemoteScriptContent; underListedId: boolean } | null> {
   for (const scriptId of recordId === listedId ? [recordId] : [recordId, listedId]) {
     try {
-      return await getScriptVersionContent(ticket, scriptId, version, options);
+      return { content: await getScriptVersionContent(ticket, scriptId, version, options), underListedId: scriptId !== recordId };
     } catch (e) {
       if (!(e instanceof BuilderApiError && e.status === 404)) {
         throw e;
@@ -287,6 +288,16 @@ async function getMergeBase(
     }
   }
   return null;
+}
+
+/**
+ * Whether a body is the one a sync record was written for. The record's hash covers the body and the
+ * settings, taken from brainCloud's copy when a file is pulled and from the file when it is pushed or
+ * a sync settles it, so the body is hashed with brainCloud's settings and with the file's. The body
+ * must match exactly; the settings only need to match one of the two.
+ */
+function bodyMatchesRecord(sha256: string, body: string, remote: ZipScript, file: LocalScript): boolean {
+  return [remote.metadata ?? {}, file.metadata ?? {}].some((metadata) => computeSyncHash({ body, metadata }) === sha256);
 }
 
 /** Drop the base records the plan found to be for another script (see SyncPlan.foreignBase). */
@@ -438,7 +449,8 @@ export interface SyncResult {
   /**
    * Unresolved conflicts, left for the developer. A conflict-marked file is written when both sides
    * were merged line by line; when there was nothing to merge against (one side deleted, no sync
-   * record, or brainCloud no longer has the recorded version) the file is left as it was.
+   * record, brainCloud no longer has the recorded version, or the version found under the script's
+   * new id may not be the one the record was written for) the file is left as it was.
    */
   conflicted: string[];
   deletedLocal: string[];
@@ -596,12 +608,15 @@ export async function sync(
         // script's history to the new id, keeping its version numbers, so a version the record's id no
         // longer has is looked for under the listed id. With no base either way, leave it for the
         // developer and go on, or every sync would stop here.
-        const baseContent = await getMergeBase(ticket, baseRec.scriptId ?? meta.scriptId, meta.scriptId, baseRec.version, options);
-        if (!baseContent) {
+        const base = await getMergeBase(ticket, baseRec.scriptId ?? meta.scriptId, meta.scriptId, baseRec.version, options);
+        // Found under the listed id, the version may be another script's: one can have taken the path
+        // since, and its version of that number then makes a clean merge that pushes the file over it.
+        // So merge against it only if the record's hash says it is the version the record was written for.
+        if (!base || (base.underListedId && !bodyMatchesRecord(baseRec.sha256, base.content.body, remoteS, localS))) {
           result.conflicted.push(path);
           break;
         }
-        const m = merge3(localS.body, baseContent.body, remoteS.body, {
+        const m = merge3(localS.body, base.content.body, remoteS.body, {
           local: 'local',
           remote: `brainCloud v${meta.version}`,
         });
